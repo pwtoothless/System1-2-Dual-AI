@@ -14,7 +14,7 @@ from homeassistant.helpers import selector
 
 DOMAIN = "system_1_2_dual_ai"
 
-DEFAULT_OLLAMA_URL = "http://192.168.86.41:11434/api/generate"
+DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
 DEFAULT_EXPOSED_ONLY = True
 DEFAULT_GRANULARITY = "full"
 
