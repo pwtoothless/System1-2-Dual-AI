@@ -48,6 +48,11 @@ User Command ("Turn on Desk LED's in Peytons Room")
 - **Light Brightness, Color & White Temperature:** Extracts percentage brightness (`brightness_pct`), warm/cool white presets (`color_temp_kelvin`), and named RGB colors (`rgb_color`) directly from your command when turning on lights—without adding extra choices to the 255-option decision budget.
 - **Live Options Flow:** Update providers, models, prompts, security scope, granularity, and credentials from the UI at any time without removing the integration.
 
+## Features In Progress
+ - Controlling Media Players
+ - Asking Temp/Humidity from Sensors inside of your Home
+ - Asking for playing song from Media Players
+
 ---
 
 ## Light Controls (Brightness, Color, Warm & Cool White)
