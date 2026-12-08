@@ -49,6 +49,12 @@ User Command ("Turn on Desk LED's in Peytons Room")
 - **Live Options Flow:** Update providers, models, prompts, security scope, granularity, AI/MCP tools, and credentials from the UI at any time without removing the integration.
 - **Reactive AI Tools & MCP Client Support:** Dynamically discovers any registered Home Assistant LLM or Model Context Protocol (MCP) integrations in the UI (`Control Home Assistant / AI Tools (MCP)`) and lets System 2 invoke them during `CHAT` turns—without bloating System 1's 255-option routing budget.
 
+## Features In Progress
+ - Controlling Media Players
+ - Asking Temp/Humidity from Sensors inside of your Home
+ - Asking for playing song from Media Players
+ - Controlling Thermostats (Including Modes)
+
 ---
 
 ## Light Controls (Brightness, Color, Warm & Cool White)
