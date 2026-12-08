@@ -22,6 +22,17 @@ def _install_ha_stubs() -> None:
             aiohttp_pkg.ClientTimeout = lambda **kwargs: None
             sys.modules["aiohttp"] = aiohttp_pkg
 
+    if "voluptuous" not in sys.modules:
+        try:
+            import voluptuous  # noqa: F401
+        except ImportError:
+            vol_pkg = types.ModuleType("voluptuous")
+            vol_pkg.Schema = lambda s: s
+            vol_pkg.Required = lambda key, default=None: key
+            vol_pkg.Optional = lambda key, default=None: key
+            vol_pkg.In = lambda opts: opts
+            sys.modules["voluptuous"] = vol_pkg
+
     if "homeassistant" in sys.modules:
         return
 
@@ -35,14 +46,19 @@ def _install_ha_stubs() -> None:
     config_entries = types.ModuleType("homeassistant.config_entries")
     const_mod = types.ModuleType("homeassistant.const")
     core_mod = types.ModuleType("homeassistant.core")
+    exc_mod = types.ModuleType("homeassistant.exceptions")
     helpers_mod = types.ModuleType("homeassistant.helpers")
     ar_mod = types.ModuleType("homeassistant.helpers.area_registry")
     dr_mod = types.ModuleType("homeassistant.helpers.device_registry")
     er_mod = types.ModuleType("homeassistant.helpers.entity_registry")
     intent_mod = types.ModuleType("homeassistant.helpers.intent")
+    llm_mod = types.ModuleType("homeassistant.helpers.llm")
+    selector_mod = types.ModuleType("homeassistant.helpers.selector")
     service_mod = types.ModuleType("homeassistant.helpers.service")
     aiohttp_mod = types.ModuleType("homeassistant.helpers.aiohttp_client")
     ent_plat_mod = types.ModuleType("homeassistant.helpers.entity_platform")
+    util_mod = types.ModuleType("homeassistant.util")
+    ulid_mod = types.ModuleType("homeassistant.util.ulid")
 
     class ConversationEntity:
         pass
@@ -84,9 +100,62 @@ def _install_ha_stubs() -> None:
 
     exposed_mod.async_should_expose = lambda hass, domain, eid: True
     const_mod.CONF_API_KEY = "api_key"
+    const_mod.CONF_LLM_HASS_API = "llm_hass_api"
     const_mod.CONF_URL = "url"
+
+    class ConfigFlow:
+        def __init_subclass__(cls, **kwargs):
+            return super().__init_subclass__()
+
+    class OptionsFlow:
+        pass
+
     config_entries.ConfigEntry = object
+    config_entries.ConfigFlow = ConfigFlow
+    config_entries.OptionsFlow = OptionsFlow
+    config_entries.ConfigFlowResult = dict
     core_mod.HomeAssistant = object
+    core_mod.callback = lambda fn: fn
+
+    class HomeAssistantError(Exception):
+        pass
+
+    exc_mod.HomeAssistantError = HomeAssistantError
+
+    class LLMContext:
+        def __init__(self, **kwargs) -> None:
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+    class ToolInput:
+        def __init__(self, tool_name: str, tool_args: dict, id: str = "id-1") -> None:
+            self.tool_name = tool_name
+            self.tool_args = tool_args
+            self.id = id
+
+    llm_mod.LLMContext = LLMContext
+    llm_mod.ToolInput = ToolInput
+    llm_mod.Tool = object
+    llm_mod.APIInstance = object
+    llm_mod.async_get_apis = lambda hass: []
+    llm_mod.async_get_api = AsyncMock(return_value=None)
+
+    class SelectSelectorMode:
+        DROPDOWN = "dropdown"
+        LIST = "list"
+
+    class TextSelectorType:
+        PASSWORD = "password"
+
+    selector_mod.SelectOptionDict = dict
+    selector_mod.SelectSelectorMode = SelectSelectorMode
+    selector_mod.SelectSelectorConfig = lambda **kwargs: kwargs
+    selector_mod.SelectSelector = lambda config: config
+    selector_mod.TextSelectorType = TextSelectorType
+    selector_mod.TextSelectorConfig = lambda **kwargs: kwargs
+    selector_mod.TextSelector = lambda config: config
+
+    ulid_mod.ulid_now = lambda: "01TESTULID0000000000000000"
 
     ar_mod.async_get = lambda hass: MagicMock()
     dr_mod.async_get = lambda hass: MagicMock()
@@ -100,7 +169,10 @@ def _install_ha_stubs() -> None:
     helpers_mod.device_registry = dr_mod
     helpers_mod.entity_registry = er_mod
     helpers_mod.intent = intent_mod
+    helpers_mod.llm = llm_mod
+    helpers_mod.selector = selector_mod
     helpers_mod.service = service_mod
+    util_mod.ulid = ulid_mod
 
     sys.modules["homeassistant"] = ha
     sys.modules["homeassistant.components"] = components
@@ -110,14 +182,19 @@ def _install_ha_stubs() -> None:
     sys.modules["homeassistant.config_entries"] = config_entries
     sys.modules["homeassistant.const"] = const_mod
     sys.modules["homeassistant.core"] = core_mod
+    sys.modules["homeassistant.exceptions"] = exc_mod
     sys.modules["homeassistant.helpers"] = helpers_mod
     sys.modules["homeassistant.helpers.area_registry"] = ar_mod
     sys.modules["homeassistant.helpers.device_registry"] = dr_mod
     sys.modules["homeassistant.helpers.entity_registry"] = er_mod
     sys.modules["homeassistant.helpers.intent"] = intent_mod
+    sys.modules["homeassistant.helpers.llm"] = llm_mod
+    sys.modules["homeassistant.helpers.selector"] = selector_mod
     sys.modules["homeassistant.helpers.service"] = service_mod
     sys.modules["homeassistant.helpers.aiohttp_client"] = aiohttp_mod
     sys.modules["homeassistant.helpers.entity_platform"] = ent_plat_mod
+    sys.modules["homeassistant.util"] = util_mod
+    sys.modules["homeassistant.util.ulid"] = ulid_mod
 
 
 _install_ha_stubs()
@@ -136,6 +213,17 @@ SPEC.loader.exec_module(conv_module)
 
 DualModelConversationEntity = conv_module.DualModelConversationEntity
 ConversationInput = sys.modules["homeassistant.components.conversation"].ConversationInput
+
+CF_PATH = (
+    REPO_ROOT
+    / "custom_components"
+    / "system_1_2_dual_ai"
+    / "config_flow.py"
+)
+CF_SPEC = importlib.util.spec_from_file_location("dual_ai_config_flow", CF_PATH)
+assert CF_SPEC and CF_SPEC.loader
+cf_module = importlib.util.module_from_spec(CF_SPEC)
+CF_SPEC.loader.exec_module(cf_module)
 
 
 def _make_state(entity_id: str, state: str, name: str, attributes: dict | None = None):
@@ -417,6 +505,236 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
 
         self.hass.services.async_call.assert_not_called()
         self.assertIn("not found", result.response.speech["plain"]["speech"].lower())
+
+    async def test_chat_with_reactive_llm_api_openrouter_tool_calls(self) -> None:
+        self.entity.config_data["api_key"] = "test-or-key"
+        self.entity.config_data["llm_hass_api"] = ["mcp-custom-server"]
+
+        tool = MagicMock()
+        tool.name = "recall_fact"
+        tool.description = "Recall a stored fact"
+        tool.parameters = {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        }
+
+        tool_result = MagicMock()
+        tool_result.data = {"facts": ["Spare key is on the porch hook."]}
+        tool_result.error = False
+
+        llm_api = MagicMock()
+        llm_api.api_prompt = "Use available MCP tools when helpful."
+        llm_api.custom_serializer = None
+        llm_api.tools = [tool]
+        llm_api.async_call_tool = AsyncMock(return_value=tool_result)
+
+        responses = [
+            # 1) System 1 decision
+            {"decisions": {"action": {"choice": "CHAT"}}},
+            # 2) System 2 initial call -> tool call
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "recall_fact",
+                                        "arguments": '{"query": "spare key"}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+            # 3) System 2 follow-up after tool result
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "<think>checking tool output</think>The spare key is on the porch hook."
+                        }
+                    }
+                ]
+            },
+        ]
+        posted_requests: list[tuple[str, dict]] = []
+
+        class _FakeResp:
+            def __init__(self, body: dict) -> None:
+                self.status = 200
+                self._body = body
+
+            async def json(self) -> dict:
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _FakeSession:
+            def post(self, url: str, headers=None, json=None, timeout=None):
+                posted_requests.append((url, json))
+                return _FakeResp(responses.pop(0))
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=_FakeSession()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(conv_module.llm, "async_get_api", AsyncMock(return_value=llm_api)) as get_api_mock,
+        ):
+            result = await self.entity.async_process(
+                ConversationInput(text="Where is the spare key?")
+            )
+
+        get_api_mock.assert_awaited_once()
+        self.assertEqual(get_api_mock.await_args.args[1], ["mcp-custom-server"])
+        llm_api.async_call_tool.assert_awaited_once()
+        self.assertEqual(llm_api.async_call_tool.await_args.args[0].tool_name, "recall_fact")
+        self.assertEqual(
+            llm_api.async_call_tool.await_args.args[0].tool_args,
+            {"query": "spare key"},
+        )
+        self.assertEqual(
+            result.response.speech["plain"]["speech"],
+            "The spare key is on the porch hook.",
+        )
+        self.assertIn("Use available MCP tools when helpful.", posted_requests[1][1]["messages"][0]["content"])
+        self.assertEqual(posted_requests[1][1]["tools"][0]["function"]["name"], "recall_fact")
+
+    async def test_chat_with_reactive_llm_api_ollama_tool_calls(self) -> None:
+        self.entity.config_data["sys2_provider"] = "Ollama"
+        self.entity.config_data["sys2_model"] = "qwen3:4b"
+        self.entity.config_data["url"] = "http://localhost:11434/api/generate"
+        self.entity.config_data["api_key"] = "test-or-key"
+        self.entity.config_data["llm_hass_api"] = ["mcp-notes"]
+
+        tool = MagicMock()
+        tool.name = "save_note"
+        tool.description = "Save a note"
+        tool.parameters = {"type": "object", "properties": {"text": {"type": "string"}}}
+
+        tool_result = MagicMock()
+        tool_result.data = {"saved": True}
+        tool_result.error = False
+
+        llm_api = MagicMock()
+        llm_api.api_prompt = ""
+        llm_api.custom_serializer = None
+        llm_api.tools = [tool]
+        llm_api.async_call_tool = AsyncMock(return_value=tool_result)
+
+        responses = [
+            {"decisions": {"action": {"choice": "CHAT"}}},
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": "save_note",
+                                "arguments": {"text": "Buy milk"},
+                            }
+                        }
+                    ],
+                }
+            },
+            {"message": {"role": "assistant", "content": "Saved your note."}},
+        ]
+        posted_urls: list[str] = []
+
+        class _FakeResp:
+            def __init__(self, body: dict) -> None:
+                self.status = 200
+                self._body = body
+
+            async def json(self) -> dict:
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _FakeSession:
+            def post(self, url: str, headers=None, json=None, timeout=None):
+                posted_urls.append(url)
+                return _FakeResp(responses.pop(0))
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=_FakeSession()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(conv_module.llm, "async_get_api", AsyncMock(return_value=llm_api)),
+        ):
+            result = await self.entity.async_process(
+                ConversationInput(text="Note to buy milk")
+            )
+
+        self.assertEqual(posted_urls[1:], ["http://localhost:11434/api/chat", "http://localhost:11434/api/chat"])
+        llm_api.async_call_tool.assert_awaited_once()
+        self.assertEqual(result.response.speech["plain"]["speech"], "Saved your note.")
+
+    async def test_config_flow_discovers_mcp_and_llm_apis_reactively(self) -> None:
+        api_a = types.SimpleNamespace(id="assist", name="Assist")
+        api_b = types.SimpleNamespace(id="mcp-server-a", name="Any User MCP Server")
+        api_c = types.SimpleNamespace(id="mcp-server-b", name="Another MCP Server")
+
+        flow = cf_module.System12DualAIConfigFlow()
+        flow.hass = MagicMock()
+        flow.providers = {"sys1_provider": "OpenRouter", "sys2_provider": "OpenRouter"}
+
+        shown_forms: list[dict] = []
+        flow.async_show_form = lambda **kwargs: shown_forms.append(kwargs) or kwargs
+
+        with patch.object(cf_module.llm, "async_get_apis", return_value=[api_a, api_b, api_c]):
+            await flow.async_step_models()
+
+        schema = shown_forms[0]["data_schema"]
+        self.assertEqual(
+            schema["llm_hass_api"]["options"],
+            [
+                {"value": "assist", "label": "Assist"},
+                {"value": "mcp-server-a", "label": "Any User MCP Server"},
+                {"value": "mcp-server-b", "label": "Another MCP Server"},
+            ],
+        )
+
+        # Options flow prunes removed MCP integrations from defaults reactively
+        opts_flow = cf_module.System12DualAIOptionsFlow()
+        opts_flow.hass = MagicMock()
+        opts_flow.providers = {"sys1_provider": "OpenRouter", "sys2_provider": "OpenRouter"}
+        opts_flow.config_entry = MagicMock(
+            data={"llm_hass_api": ["mcp-server-a", "mcp-removed"]},
+            options={},
+        )
+        opts_forms: list[dict] = []
+        opts_flow.async_show_form = lambda **kwargs: opts_forms.append(kwargs) or kwargs
+
+        with patch.object(cf_module.llm, "async_get_apis", return_value=[api_a, api_b]):
+            await opts_flow.async_step_models()
+
+        opts_schema = opts_forms[0]["data_schema"]
+        self.assertEqual(
+            opts_schema["llm_hass_api"]["options"],
+            [
+                {"value": "assist", "label": "Assist"},
+                {"value": "mcp-server-a", "label": "Any User MCP Server"},
+            ],
+        )
 
 
 if __name__ == "__main__":

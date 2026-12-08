@@ -19,6 +19,7 @@
           "sys2_prompt": "System 2 Prompt",
           "exposed_only": "Assist-Exposed Entities Only (Recommended for security)",
           "control_granularity": "Device Control Granularity (255-option cap)",
+          "llm_hass_api": "Control Home Assistant / AI Tools (MCP)",
           "api_key": "OpenRouter API Key",
           "url": "Ollama Generate URL"
         }
@@ -49,6 +50,7 @@
           "sys2_prompt": "System 2 Prompt",
           "exposed_only": "Assist-Exposed Entities Only (Recommended for security)",
           "control_granularity": "Device Control Granularity (255-option cap)",
+          "llm_hass_api": "Control Home Assistant / AI Tools (MCP)",
           "api_key": "OpenRouter API Key",
           "url": "Ollama Generate URL"
         }
