@@ -46,7 +46,8 @@ User Command ("Turn on Desk LED's in Peytons Room")
 - **Weather & Forecast Support:** Includes Assist-exposed `weather.*` entities as `GET_WEATHER` choices in System 1, automatically fetching current conditions plus `daily` and `hourly` forecasts (`weather.get_forecasts`) for System 2 to answer today/tomorrow weather questions.
 - **Originating Device & Room Context:** Resolves both the speaking satellite device (`{device}`) and its area (`{room}`) from `device_id` and passes them to both System 1 and System 2.
 - **Light Brightness, Color & White Temperature:** Extracts percentage brightness (`brightness_pct`), warm/cool white presets (`color_temp_kelvin`), and named RGB colors (`rgb_color`) directly from your command when turning on lights—without adding extra choices to the 255-option decision budget.
-- **Live Options Flow:** Update providers, models, prompts, security scope, granularity, and credentials from the UI at any time without removing the integration.
+- **Live Options Flow:** Update providers, models, prompts, security scope, granularity, AI/MCP tools, and credentials from the UI at any time without removing the integration.
+- **Reactive AI Tools & MCP Client Support:** Dynamically discovers any registered Home Assistant LLM or Model Context Protocol (MCP) integrations in the UI (`Control Home Assistant / AI Tools (MCP)`) and lets System 2 invoke them during `CHAT` turns—without bloating System 1's 255-option routing budget.
 
 ---
 
@@ -105,6 +106,7 @@ System 1 only needs to select `TURN_ON <light.entity>`—it does **not** need se
    - **System 2 Prompt:** Supports `{time}` (current local time and date).
    - **Assist-Exposed Entities Only:** Checked (`true`) by default for security.
    - **Device Control Granularity:** Choose `Full`, `Compact`, or `Minimal (State-aware single action)`.
+   - **Control Home Assistant / AI Tools (MCP):** Optional multi-select populated dynamically from your installed Home Assistant LLM / MCP integrations (none selected by default). Selected tools are available to System 2 during `CHAT` turns.
    - **OpenRouter API Key** (shown if either provider is OpenRouter) / **Ollama Generate URL** (shown if either provider is Ollama).
 4. **Assign to a Voice Assistant:**
    - Go to **Settings → Voice Assistants**, create or edit an assistant, and set **Conversation agent** to **System 1 & 2 Dual AI**.

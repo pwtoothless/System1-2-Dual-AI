@@ -10,7 +10,12 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_API_KEY, CONF_URL
 from homeassistant.core import callback
-from homeassistant.helpers import selector
+from homeassistant.helpers import llm, selector
+
+try:
+    from homeassistant.const import CONF_LLM_HASS_API
+except ImportError:  # pragma: no cover - fallback for older HA or stubs
+    CONF_LLM_HASS_API = "llm_hass_api"
 
 DOMAIN = "system_1_2_dual_ai"
 
@@ -44,6 +49,16 @@ DEFAULT_SYS2 = (
     "If the user issued a device command, summarize the Action State into a natural, "
     "single-sentence spoken reply."
 )
+
+
+def _get_hass_api_options(hass: Any) -> list[selector.SelectOptionDict]:
+    """Dynamically discover all registered Home Assistant LLM / MCP APIs."""
+    if hass is None:
+        return []
+    return [
+        selector.SelectOptionDict(value=api.id, label=api.name)
+        for api in llm.async_get_apis(hass)
+    ]
 
 
 def _validate_models_input(
@@ -112,9 +127,11 @@ class System12DualAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             errors = _validate_models_input(self.providers, user_input)
             if not errors:
+                entry_data = {**self.providers, **user_input}
+                entry_data.setdefault(CONF_LLM_HASS_API, [])
                 return self.async_create_entry(
                     title="System 1 & 2 Dual AI",
-                    data={**self.providers, **user_input},
+                    data=entry_data,
                 )
 
         schema: dict[Any, Any] = {
@@ -136,6 +153,18 @@ class System12DualAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
             ),
         }
+
+        hass_apis = _get_hass_api_options(self.hass)
+        if hass_apis:
+            schema[vol.Optional(CONF_LLM_HASS_API, default=[])] = (
+                selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=hass_apis,
+                        multiple=True,
+                        mode=selector.SelectSelectorMode.LIST,
+                    )
+                )
+            )
 
         selected = {self.providers["sys1_provider"], self.providers["sys2_provider"]}
         if "OpenRouter" in selected:
@@ -198,9 +227,11 @@ class System12DualAIOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             errors = _validate_models_input(self.providers, user_input)
             if not errors:
+                new_options = {**self.providers, **user_input}
+                new_options.setdefault(CONF_LLM_HASS_API, [])
                 return self.async_create_entry(
                     title="",
-                    data={**self.providers, **user_input},
+                    data=new_options,
                 )
 
         opts = self.config_entry.options
@@ -244,6 +275,25 @@ class System12DualAIOptionsFlow(config_entries.OptionsFlow):
                 )
             ),
         }
+
+        hass_apis = _get_hass_api_options(self.hass)
+        valid_api_ids = {api["value"] for api in hass_apis}
+        raw_apis = opts.get(CONF_LLM_HASS_API, data.get(CONF_LLM_HASS_API, []))
+        if isinstance(raw_apis, str):
+            raw_apis = [raw_apis]
+        default_apis = [
+            api_id for api_id in (raw_apis or []) if api_id in valid_api_ids
+        ]
+        if hass_apis:
+            schema[vol.Optional(CONF_LLM_HASS_API, default=default_apis)] = (
+                selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=hass_apis,
+                        multiple=True,
+                        mode=selector.SelectSelectorMode.LIST,
+                    )
+                )
+            )
 
         selected = {self.providers["sys1_provider"], self.providers["sys2_provider"]}
         if "OpenRouter" in selected:

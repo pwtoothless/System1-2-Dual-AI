@@ -15,15 +15,28 @@ from homeassistant.components.homeassistant.exposed_entities import async_should
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_API_KEY, CONF_URL
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
     area_registry as ar,
     device_registry as dr,
     entity_registry as er,
     intent,
+    llm,
     service as service_helper,
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util.ulid import ulid_now
+
+try:
+    from homeassistant.const import CONF_LLM_HASS_API
+except ImportError:  # pragma: no cover - fallback for older HA or stubs
+    CONF_LLM_HASS_API = "llm_hass_api"
+
+try:
+    import probatio
+except ImportError:  # pragma: no cover - fallback for lightweight unit test stubs
+    probatio = None
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,6 +62,7 @@ ACTION_SERVICE_MAP = {
 }
 
 MAX_DECISION_CHOICES = 255
+MAX_TOOL_ITERATIONS = 5
 
 COLOR_TEMP_PRESETS_KELVIN: dict[str, int] = {
     "warm white": 2700,
@@ -82,6 +96,72 @@ def _normalize_text(text: str) -> str:
         .replace("\u201d", '"')
         .strip()
     )
+
+
+def _strip_thinking(text: str) -> str:
+    """Remove <think>...</think> reasoning blocks from spoken replies."""
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+
+def _format_llm_tool(
+    tool: llm.Tool, custom_serializer: Any = None
+) -> dict[str, Any]:
+    """Convert a Home Assistant llm.Tool into an OpenAI function tool schema."""
+    unsupported_keys = {"oneOf", "anyOf", "allOf"}
+    if probatio is not None:
+        schema = probatio.to_openapi(
+            tool.parameters,
+            custom_serializer=custom_serializer,
+            openapi_version="3.1.0",
+        )
+    elif isinstance(tool.parameters, dict):
+        schema = dict(tool.parameters)
+    else:
+        schema = {"type": "object", "properties": {}}
+    schema = {k: v for k, v in schema.items() if k not in unsupported_keys}
+    function_def: dict[str, Any] = {
+        "name": tool.name,
+        "parameters": schema,
+    }
+    if tool.description:
+        function_def["description"] = tool.description
+    return {"type": "function", "function": function_def}
+
+
+async def _execute_llm_tool(
+    llm_api: llm.APIInstance,
+    tool_name: str,
+    raw_args: Any,
+    tool_call_id: str,
+) -> dict[str, Any]:
+    """Execute a Home Assistant llm.Tool call safely and return a JSON-serializable dict."""
+    if isinstance(raw_args, dict):
+        tool_args = raw_args
+    elif isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+        except json.JSONDecodeError as err:
+            return {"error": f"Invalid JSON arguments for {tool_name}: {err}"}
+        if not isinstance(parsed, dict):
+            return {"error": f"Tool arguments for {tool_name} must be a JSON object."}
+        tool_args = parsed
+    else:
+        tool_args = {}
+
+    try:
+        result = await llm_api.async_call_tool(
+            llm.ToolInput(
+                tool_name=tool_name,
+                tool_args=tool_args,
+                id=tool_call_id,
+            )
+        )
+        if hasattr(result, "data"):
+            return {"data": result.data, "error": getattr(result, "error", False)}
+        return {"data": result, "error": False}
+    except Exception as err:
+        _LOGGER.warning("LLM/MCP tool %s failed: %s", tool_name, err)
+        return {"error": str(err)}
 
 
 async def async_setup_entry(
@@ -129,6 +209,101 @@ class DualModelConversationEntity(conversation.ConversationEntity):
         """Return supported languages."""
         return "*"
 
+    async def _run_tool_loop(
+        self,
+        session: aiohttp.ClientSession,
+        provider: str,
+        endpoint_url: str,
+        headers: dict[str, str] | None,
+        model: str,
+        sys_prompt: str,
+        user_prompt: str,
+        formatted_tools: list[dict[str, Any]],
+        llm_api: llm.APIInstance,
+    ) -> str:
+        """Run a multi-turn tool-calling chat loop against OpenRouter or Ollama."""
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        def _build_payload(include_tools: bool) -> dict[str, Any]:
+            if provider == "Ollama":
+                body: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "stream": False,
+                    "options": {"temperature": 0.1},
+                }
+                if include_tools:
+                    body["tools"] = formatted_tools
+                return body
+            body = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.1,
+            }
+            if include_tools:
+                body["tools"] = formatted_tools
+                body["tool_choice"] = "auto"
+            return body
+
+        async def _post_chat(include_tools: bool) -> dict[str, Any]:
+            async with session.post(
+                endpoint_url,
+                headers=headers,
+                json=_build_payload(include_tools),
+                timeout=aiohttp.ClientTimeout(total=45),
+            ) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    raise RuntimeError(f"{provider} HTTP {resp.status}: {body[:500]}")
+                res = await resp.json()
+                if "error" in res:
+                    raise RuntimeError(str(res["error"]))
+                if provider == "Ollama":
+                    return res.get("message") or {}
+                choices = res.get("choices") or []
+                if not choices:
+                    raise RuntimeError("OpenRouter returned no choices")
+                return choices[0]["message"]
+
+        used_tools = False
+        for _ in range(MAX_TOOL_ITERATIONS):
+            msg = await _post_chat(include_tools=True)
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                reply = _strip_thinking(str(msg.get("content") or ""))
+                return reply or ("Done." if used_tools else "")
+
+            used_tools = True
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": msg.get("content") if provider == "OpenRouter" else (msg.get("content") or ""),
+                "tool_calls": tool_calls,
+            }
+            messages.append(assistant_msg)
+
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                tc_id = str(tc.get("id") or ulid_now())
+                res_payload = await _execute_llm_tool(
+                    llm_api,
+                    str(fn.get("name") or ""),
+                    fn.get("arguments"),
+                    tc_id,
+                )
+                tool_msg: dict[str, Any] = {
+                    "role": "tool",
+                    "content": json.dumps(res_payload, default=str),
+                }
+                if provider == "OpenRouter":
+                    tool_msg["tool_call_id"] = tc_id
+                messages.append(tool_msg)
+
+        final_msg = await _post_chat(include_tools=False)
+        return _strip_thinking(str(final_msg.get("content") or "")) or "Done."
+
     async def _call_llm(
         self,
         session: aiohttp.ClientSession,
@@ -137,17 +312,47 @@ class DualModelConversationEntity(conversation.ConversationEntity):
         sys_prompt: str,
         user_prompt: str,
         choices_list: list[str] | None = None,
+        llm_api: llm.APIInstance | None = None,
     ) -> str:
         """Call the configured LLM provider and return the text response."""
         if not provider or not model:
             raise ValueError("LLM provider and model must be configured")
+
+        formatted_tools: list[dict[str, Any]] = []
+        effective_sys_prompt = sys_prompt
+        if llm_api is not None and llm_api.tools and not choices_list:
+            if llm_api.api_prompt:
+                effective_sys_prompt = f"{sys_prompt}\n\n{llm_api.api_prompt}"
+            formatted_tools = [
+                _format_llm_tool(tool, llm_api.custom_serializer)
+                for tool in llm_api.tools
+            ]
 
         if provider == "Ollama":
             url = self.config_data.get(CONF_URL)
             if not url:
                 raise ValueError("Ollama URL is not configured")
 
-            full_prompt = f"{sys_prompt}\n\n{user_prompt}"
+            if formatted_tools and llm_api is not None:
+                stripped_url = url.rstrip("/")
+                chat_url = (
+                    stripped_url[: -len("/api/generate")] + "/api/chat"
+                    if stripped_url.endswith("/api/generate")
+                    else url
+                )
+                return await self._run_tool_loop(
+                    session,
+                    "Ollama",
+                    chat_url,
+                    None,
+                    model,
+                    effective_sys_prompt,
+                    user_prompt,
+                    formatted_tools,
+                    llm_api,
+                )
+
+            full_prompt = f"{effective_sys_prompt}\n\n{user_prompt}"
             if choices_list:
                 full_prompt += (
                     "\n\nAVAILABLE CHOICES:\n"
@@ -170,7 +375,8 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 res = await resp.json()
                 if "error" in res:
                     raise RuntimeError(str(res["error"]))
-                return str(res.get("response", "")).strip()
+                raw = str(res.get("response", "")).strip()
+                return raw if choices_list else _strip_thinking(raw)
 
         if provider == "OpenRouter":
             api_key = self.config_data.get(CONF_API_KEY)
@@ -201,14 +407,27 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     "questions": {
                         "action": {
                             "type": "choice",
-                            "instructions": sys_prompt,
+                            "instructions": effective_sys_prompt,
                             "criteria": criteria,
                         }
                     },
                 }
             else:
                 api_url = "https://openrouter.ai/api/v1/chat/completions"
-                sys_prompt_final = sys_prompt
+                if formatted_tools and llm_api is not None:
+                    return await self._run_tool_loop(
+                        session,
+                        "OpenRouter",
+                        api_url,
+                        headers,
+                        model,
+                        effective_sys_prompt,
+                        user_prompt,
+                        formatted_tools,
+                        llm_api,
+                    )
+
+                sys_prompt_final = effective_sys_prompt
                 if choices_list:
                     sys_prompt_final += (
                         "\n\nAVAILABLE CHOICES:\n"
@@ -251,7 +470,8 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 choices = res.get("choices") or []
                 if not choices:
                     raise RuntimeError("OpenRouter returned no choices")
-                return str(choices[0]["message"]["content"]).strip()
+                raw = str(choices[0]["message"]["content"]).strip()
+                return raw if choices_list else _strip_thinking(raw)
 
         raise ValueError(f"Unsupported provider: {provider}")
 
@@ -849,6 +1069,32 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     f"Decision Array Output: {decision}"
                 )
 
+        llm_api: llm.APIInstance | None = None
+        if domain == "chat":
+            llm_api_ids = self.config_data.get(CONF_LLM_HASS_API) or []
+            if isinstance(llm_api_ids, str):
+                llm_api_ids = [llm_api_ids]
+            if llm_api_ids:
+                llm_context = llm.LLMContext(
+                    platform="system_1_2_dual_ai",
+                    context=getattr(user_input, "context", None),
+                    language=user_input.language,
+                    assistant=conversation.DOMAIN,
+                    device_id=user_input.device_id,
+                    agent_id=getattr(self, "entity_id", None),
+                )
+                try:
+                    llm_api = await llm.async_get_api(
+                        self.hass, llm_api_ids, llm_context
+                    )
+                except HomeAssistantError as err:
+                    _LOGGER.warning(
+                        "Failed to load configured LLM APIs %s: %s",
+                        llm_api_ids,
+                        err,
+                    )
+
+        call_kwargs: dict[str, Any] = {"llm_api": llm_api} if llm_api is not None else {}
         try:
             spoken_reply = await self._call_llm(
                 session,
@@ -856,6 +1102,7 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 self.config_data.get("sys2_model"),
                 sys2_prompt,
                 sys2_user,
+                **call_kwargs,
             )
         except Exception as err:
             _LOGGER.error("System 2 Error: %s", err)
