@@ -1072,6 +1072,74 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
             [{"value": "media_player.kitchen", "label": "Kitchen Speaker (media_player.kitchen)"}],
         )
 
+    async def test_multi_action_light_color_scoped_per_clause(self) -> None:
+        self.entity.config_data["multi_action_mode"] = "max_turns"
+        self.entity.config_data["max_action_turns"] = 3
+        self.entity.hass.states = _FakeStates(
+            [
+                _FakeState(
+                    "light.desk_led_strip",
+                    "off",
+                    "Desk LED Strip",
+                    {"supported_color_modes": ["rgb"]},
+                ),
+                _FakeState(
+                    "light.bed_led_strip",
+                    "off",
+                    "Bed LED Strip",
+                    {"supported_color_modes": ["rgb"]},
+                ),
+            ]
+        )
+
+        sys1_turns = [
+            "TURN_ON light.desk_led_strip (Desk LED Strip)",
+            "TURN_ON light.bed_led_strip (Bed LED Strip)",
+            "DONE",
+        ]
+
+        async def _fake_call_llm(session, provider, model, sys_prompt, user_prompt, **kwargs):
+            if "choices_list" in kwargs:
+                return sys1_turns.pop(0)
+            return "Set desk LED strip to blue and turned on bed LED strip."
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=MagicMock()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(self.entity, "_call_llm", side_effect=_fake_call_llm),
+        ):
+            res = await self.entity.async_process(
+                ConversationInput(
+                    text="Set the desk LED strip to blue and turn on the bed LED strip"
+                )
+            )
+
+        calls = self.entity.hass.services.async_call.await_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[0].args,
+            (
+                "light",
+                "turn_on",
+                {"entity_id": "light.desk_led_strip", "rgb_color": [0, 0, 255]},
+            ),
+        )
+        self.assertEqual(
+            calls[1].args,
+            (
+                "light",
+                "turn_on",
+                {"entity_id": "light.bed_led_strip"},
+            ),
+        )
+        self.assertEqual(
+            res.response.speech["plain"]["speech"],
+            "Set desk LED strip to blue and turned on bed LED strip.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
