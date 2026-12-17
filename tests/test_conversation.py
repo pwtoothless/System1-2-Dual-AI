@@ -226,6 +226,21 @@ cf_module = importlib.util.module_from_spec(CF_SPEC)
 CF_SPEC.loader.exec_module(cf_module)
 
 
+class _FakeStates:
+    def __init__(self, states: list) -> None:
+        self._states = {s.entity_id: s for s in states}
+
+    def async_all(self) -> list:
+        return list(self._states.values())
+
+    def get(self, entity_id: str):
+        return self._states.get(entity_id)
+
+
+def _FakeState(entity_id: str, state: str, name: str, attributes: dict | None = None):
+    return _make_state(entity_id, state, name, attributes)
+
+
 def _make_state(entity_id: str, state: str, name: str, attributes: dict | None = None):
     st = MagicMock()
     st.entity_id = entity_id
@@ -734,6 +749,327 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
                 {"value": "assist", "label": "Assist"},
                 {"value": "mcp-server-a", "label": "Any User MCP Server"},
             ],
+        )
+
+    async def test_sensor_temp_humidity_filtering_and_query(self) -> None:
+        self.entity.hass.states = _FakeStates(
+            [
+                _FakeState(
+                    "sensor.living_room_temp",
+                    "72.5",
+                    "Living Room Temperature",
+                    {"device_class": "temperature", "unit_of_measurement": "°F"},
+                ),
+                _FakeState(
+                    "sensor.phone_battery",
+                    "85",
+                    "Phone Battery",
+                    {"device_class": "battery", "unit_of_measurement": "%"},
+                ),
+            ]
+        )
+        with (
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+        ):
+            choices = self.entity._build_choices_array("Living Room", "what is the temperature")
+
+        self.assertIn(
+            "GET_SENSOR sensor.living_room_temp (Living Room Temperature)", choices
+        )
+        self.assertFalse(any("sensor.phone_battery" in c for c in choices))
+
+        self.entity.config_data["multi_action_mode"] = "single"
+        sys2_prompts: list[str] = []
+
+        async def _fake_call_llm(session, provider, model, sys_prompt, user_prompt, **kwargs):
+            if "choices_list" in kwargs:
+                return "GET_SENSOR sensor.living_room_temp (Living Room Temperature)"
+            sys2_prompts.append(user_prompt)
+            return "The living room is 72.5 degrees."
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=MagicMock()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(self.entity, "_call_llm", side_effect=_fake_call_llm),
+        ):
+            result = await self.entity.async_process(
+                ConversationInput(text="What is the temperature in the living room?")
+            )
+
+        self.entity.hass.services.async_call.assert_not_awaited()
+        self.assertIn("Sensor Data:", sys2_prompts[0])
+        self.assertIn("72.5", sys2_prompts[0])
+        self.assertEqual(
+            result.response.speech["plain"]["speech"],
+            "The living room is 72.5 degrees.",
+        )
+
+    async def test_media_player_info_and_explicit_full_controls(self) -> None:
+        self.entity.config_data["use_music_assistant"] = True
+        self.entity.config_data["control_granularity"] = "full"
+        self.entity.config_data["multi_action_mode"] = "single"
+        self.entity.hass.states = _FakeStates(
+            [
+                _FakeState(
+                    "media_player.kitchen",
+                    "playing",
+                    "Kitchen Speaker",
+                    {
+                        "media_title": "Bohemian Rhapsody",
+                        "media_artist": "Queen",
+                        "mass_player_type": "player",
+                    },
+                ),
+            ]
+        )
+
+        with (
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+        ):
+            choices = self.entity._build_choices_array("Kitchen", "pause kitchen speaker")
+
+        for prefix in (
+            "GET_MEDIA_INFO media_player.kitchen",
+            "MEDIA_PLAY media_player.kitchen",
+            "MEDIA_PAUSE media_player.kitchen",
+            "MEDIA_NEXT media_player.kitchen",
+            "MEDIA_PREVIOUS media_player.kitchen",
+            "MEDIA_QUEUE media_player.kitchen",
+            "MEDIA_TRANSFER media_player.kitchen",
+        ):
+            self.assertTrue(any(c.startswith(prefix) for c in choices), f"Missing {prefix}")
+
+        # Now-playing query
+        sys2_prompts: list[str] = []
+
+        async def _fake_call_llm(session, provider, model, sys_prompt, user_prompt, **kwargs):
+            if "choices_list" in kwargs:
+                return "GET_MEDIA_INFO media_player.kitchen (Kitchen Speaker)"
+            sys2_prompts.append(user_prompt)
+            return "Bohemian Rhapsody by Queen is playing."
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=MagicMock()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(self.entity, "_call_llm", side_effect=_fake_call_llm),
+        ):
+            result = await self.entity.async_process(
+                ConversationInput(text="What song is playing in the kitchen?")
+            )
+
+        self.assertIn("Media Player Data:", sys2_prompts[0])
+        self.assertIn("Bohemian Rhapsody", sys2_prompts[0])
+        self.assertEqual(
+            result.response.speech["plain"]["speech"],
+            "Bohemian Rhapsody by Queen is playing.",
+        )
+
+    async def test_media_player_compact_control_and_transfer_security(self) -> None:
+        self.entity.config_data["use_music_assistant"] = True
+        self.entity.config_data["control_granularity"] = "compact"
+        self.entity.config_data["multi_action_mode"] = "single"
+        self.entity.hass.states = _FakeStates(
+            [
+                _FakeState("media_player.kitchen", "playing", "Kitchen Speaker"),
+                _FakeState("media_player.living_room", "idle", "Living Room Speaker"),
+            ]
+        )
+
+        # Rejects transfer to an unexposed/unoffered speaker
+        async def _fake_call_llm_bad(session, provider, model, sys_prompt, user_prompt, **kwargs):
+            if "choices_list" in kwargs:
+                return "MEDIA_CONTROL media_player.kitchen (Kitchen Speaker)"
+            if "Allowed Transfer Targets" in user_prompt:
+                return json.dumps(
+                    {
+                        "action": "transfer",
+                        "query": None,
+                        "target_entity_id": "media_player.secret_speaker",
+                    }
+                )
+            return f"SUMMARY:{user_prompt}"
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=MagicMock()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={"music_assistant": {"transfer_queue": {}}})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(self.entity, "_call_llm", side_effect=_fake_call_llm_bad),
+        ):
+            res = await self.entity.async_process(
+                ConversationInput(text="Transfer music to secret speaker")
+            )
+
+        self.entity.hass.services.async_call.assert_not_awaited()
+        self.assertIn("not allowed or exposed", res.response.speech["plain"]["speech"])
+
+        # Valid transfer to exposed Living Room Speaker
+        async def _fake_call_llm_ok(session, provider, model, sys_prompt, user_prompt, **kwargs):
+            if "choices_list" in kwargs:
+                return "MEDIA_CONTROL media_player.kitchen (Kitchen Speaker)"
+            if "Allowed Transfer Targets" in user_prompt:
+                return json.dumps(
+                    {
+                        "action": "transfer",
+                        "query": None,
+                        "target_entity_id": "media_player.living_room",
+                    }
+                )
+            return "Transferred music to the living room."
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=MagicMock()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={"music_assistant": {"transfer_queue": {}}})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(self.entity, "_call_llm", side_effect=_fake_call_llm_ok),
+        ):
+            res = await self.entity.async_process(
+                ConversationInput(text="Transfer music from kitchen to living room")
+            )
+
+        self.entity.hass.services.async_call.assert_awaited_once_with(
+            "music_assistant",
+            "transfer_queue",
+            {"entity_id": "media_player.living_room", "source_player": "media_player.kitchen"},
+            blocking=True,
+        )
+        self.assertEqual(
+            res.response.speech["plain"]["speech"],
+            "Transferred music to the living room.",
+        )
+
+    async def test_climate_set_and_get_with_capability_validation(self) -> None:
+        self.entity.config_data["multi_action_mode"] = "single"
+        self.entity.hass.states = _FakeStates(
+            [
+                _FakeState(
+                    "climate.hallway",
+                    "cool",
+                    "Hallway Thermostat",
+                    {
+                        "hvac_modes": ["heat", "cool", "off"],
+                        "min_temp": 60,
+                        "max_temp": 80,
+                        "current_temperature": 71,
+                    },
+                )
+            ]
+        )
+
+        async def _fake_call_llm(session, provider, model, sys_prompt, user_prompt, **kwargs):
+            if "choices_list" in kwargs:
+                return "SET_CLIMATE climate.hallway (Hallway Thermostat)"
+            return "Set the hallway thermostat to heat at 80 degrees."
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=MagicMock()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(self.entity, "_call_llm", side_effect=_fake_call_llm),
+        ):
+            res = await self.entity.async_process(
+                ConversationInput(text="Set hallway thermostat to heat at 95 degrees")
+            )
+
+        # Clamped to max_temp=80 and hvac_mode=heat
+        calls = self.entity.hass.services.async_call.await_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[0].args,
+            ("climate", "set_hvac_mode", {"entity_id": "climate.hallway", "hvac_mode": "heat"}),
+        )
+        self.assertEqual(
+            calls[1].args,
+            ("climate", "set_temperature", {"entity_id": "climate.hallway", "temperature": 80}),
+        )
+        self.assertEqual(
+            res.response.speech["plain"]["speech"],
+            "Set the hallway thermostat to heat at 80 degrees.",
+        )
+
+    async def test_multi_action_max_turns_and_until_done(self) -> None:
+        self.entity.config_data["multi_action_mode"] = "until_done"
+        self.entity.hass.states = _FakeStates(
+            [
+                _FakeState("light.kitchen", "off", "Kitchen Light"),
+                _FakeState("switch.fan", "off", "Bedroom Fan"),
+            ]
+        )
+
+        sys1_turns = [
+            "TURN_ON light.kitchen (Kitchen Light)",
+            "TURN_ON switch.fan (Bedroom Fan)",
+            "DONE",
+        ]
+        seen_turn_choices: list[list[str]] = []
+
+        async def _fake_call_llm(session, provider, model, sys_prompt, user_prompt, **kwargs):
+            if "choices_list" in kwargs:
+                seen_turn_choices.append(kwargs["choices_list"])
+                return sys1_turns.pop(0)
+            self.assertIn("Multi-Action Results:", user_prompt)
+            return "Turned on the kitchen light and bedroom fan."
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=MagicMock()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(self.entity, "_call_llm", side_effect=_fake_call_llm),
+        ):
+            res = await self.entity.async_process(
+                ConversationInput(text="Turn on the kitchen light and the bedroom fan")
+            )
+
+        self.assertEqual(len(seen_turn_choices), 3)
+        self.assertEqual(seen_turn_choices[1][0], "DONE")
+        # Already-executed action is excluded on Turn 2
+        self.assertFalse(
+            any(c.startswith("TURN_ON light.kitchen") for c in seen_turn_choices[1])
+        )
+        self.assertEqual(self.entity.hass.services.async_call.await_count, 2)
+        self.assertEqual(
+            res.response.speech["plain"]["speech"],
+            "Turned on the kitchen light and bedroom fan.",
+        )
+
+    async def test_config_flow_multi_action_and_music_assistant_options(self) -> None:
+        flow = cf_module.System12DualAIConfigFlow()
+        flow.hass = MagicMock()
+        flow.hass.states = _FakeStates(
+            [_FakeState("media_player.kitchen", "idle", "Kitchen Speaker")]
+        )
+        flow.providers = {"sys1_provider": "Ollama", "sys2_provider": "OpenRouter"}
+
+        shown_forms: list[dict] = []
+        flow.async_show_form = lambda **kwargs: shown_forms.append(kwargs) or kwargs
+
+        with patch.object(cf_module.llm, "async_get_apis", return_value=[]):
+            await flow.async_step_models()
+
+        schema = shown_forms[0]["data_schema"]
+        self.assertIn("multi_action_mode", schema)
+        self.assertIn("max_action_turns", schema)
+        self.assertIn("use_music_assistant", schema)
+        self.assertEqual(
+            schema["music_assistant_players"]["options"],
+            [{"value": "media_player.kitchen", "label": "Kitchen Speaker (media_player.kitchen)"}],
         )
 
 

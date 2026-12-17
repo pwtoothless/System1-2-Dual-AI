@@ -22,6 +22,9 @@ DOMAIN = "system_1_2_dual_ai"
 DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
 DEFAULT_EXPOSED_ONLY = True
 DEFAULT_GRANULARITY = "full"
+DEFAULT_MULTI_ACTION_MODE = "max_turns"
+DEFAULT_MAX_ACTION_TURNS = 3
+DEFAULT_USE_MUSIC_ASSISTANT = False
 
 GRANULARITY_OPTIONS = [
     selector.SelectOptionDict(
@@ -35,6 +38,20 @@ GRANULARITY_OPTIONS = [
     selector.SelectOptionDict(
         value="state_aware",
         label="Minimal (State-aware single action) — Recommended for 126–254 devices",
+    ),
+]
+MULTI_ACTION_MODE_OPTIONS = [
+    selector.SelectOptionDict(
+        value="single",
+        label="Single Action (1 System 1 turn)",
+    ),
+    selector.SelectOptionDict(
+        value="max_turns",
+        label="Multi-Action (Up to Max Turns)",
+    ),
+    selector.SelectOptionDict(
+        value="until_done",
+        label="Multi-Action (Loop until DONE)",
     ),
 ]
 DEFAULT_SYS1 = (
@@ -59,6 +76,23 @@ def _get_hass_api_options(hass: Any) -> list[selector.SelectOptionDict]:
         selector.SelectOptionDict(value=api.id, label=api.name)
         for api in llm.async_get_apis(hass)
     ]
+
+
+def _get_media_player_options(hass: Any) -> list[selector.SelectOptionDict]:
+    """Discover available media_player entities for optional Music Assistant selection."""
+    if hass is None or not hasattr(hass, "states"):
+        return []
+    options: list[selector.SelectOptionDict] = []
+    for state in hass.states.async_all():
+        if getattr(state, "domain", None) == "media_player":
+            friendly = getattr(state, "name", state.entity_id)
+            options.append(
+                selector.SelectOptionDict(
+                    value=state.entity_id,
+                    label=f"{friendly} ({state.entity_id})",
+                )
+            )
+    return options
 
 
 def _validate_models_input(
@@ -129,6 +163,7 @@ class System12DualAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if not errors:
                 entry_data = {**self.providers, **user_input}
                 entry_data.setdefault(CONF_LLM_HASS_API, [])
+                entry_data.setdefault("music_assistant_players", [])
                 return self.async_create_entry(
                     title="System 1 & 2 Dual AI",
                     data=entry_data,
@@ -152,7 +187,33 @@ class System12DualAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     mode=selector.SelectSelectorMode.DROPDOWN,
                 )
             ),
+            vol.Required(
+                "multi_action_mode", default=DEFAULT_MULTI_ACTION_MODE
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=MULTI_ACTION_MODE_OPTIONS,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Required(
+                "max_action_turns", default=DEFAULT_MAX_ACTION_TURNS
+            ): vol.In([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            vol.Optional(
+                "use_music_assistant", default=DEFAULT_USE_MUSIC_ASSISTANT
+            ): bool,
         }
+
+        media_players = _get_media_player_options(self.hass)
+        if media_players:
+            schema[vol.Optional("music_assistant_players", default=[])] = (
+                selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=media_players,
+                        multiple=True,
+                        mode=selector.SelectSelectorMode.LIST,
+                    )
+                )
+            )
 
         hass_apis = _get_hass_api_options(self.hass)
         if hass_apis:
@@ -229,6 +290,7 @@ class System12DualAIOptionsFlow(config_entries.OptionsFlow):
             if not errors:
                 new_options = {**self.providers, **user_input}
                 new_options.setdefault(CONF_LLM_HASS_API, [])
+                new_options.setdefault("music_assistant_players", [])
                 return self.async_create_entry(
                     title="",
                     data=new_options,
@@ -274,7 +336,54 @@ class System12DualAIOptionsFlow(config_entries.OptionsFlow):
                     mode=selector.SelectSelectorMode.DROPDOWN,
                 )
             ),
+            vol.Required(
+                "multi_action_mode",
+                default=opts.get(
+                    "multi_action_mode",
+                    data.get("multi_action_mode", DEFAULT_MULTI_ACTION_MODE),
+                ),
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=MULTI_ACTION_MODE_OPTIONS,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Required(
+                "max_action_turns",
+                default=opts.get(
+                    "max_action_turns",
+                    data.get("max_action_turns", DEFAULT_MAX_ACTION_TURNS),
+                ),
+            ): vol.In([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            vol.Optional(
+                "use_music_assistant",
+                default=opts.get(
+                    "use_music_assistant",
+                    data.get("use_music_assistant", DEFAULT_USE_MUSIC_ASSISTANT),
+                ),
+            ): bool,
         }
+
+        media_players = _get_media_player_options(self.hass)
+        valid_mp_ids = {mp["value"] for mp in media_players}
+        raw_mps = opts.get(
+            "music_assistant_players", data.get("music_assistant_players", [])
+        )
+        if isinstance(raw_mps, str):
+            raw_mps = [raw_mps]
+        default_mps = [
+            mp_id for mp_id in (raw_mps or []) if mp_id in valid_mp_ids
+        ]
+        if media_players:
+            schema[vol.Optional("music_assistant_players", default=default_mps)] = (
+                selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=media_players,
+                        multiple=True,
+                        mode=selector.SelectSelectorMode.LIST,
+                    )
+                )
+            )
 
         hass_apis = _get_hass_api_options(self.hass)
         valid_api_ids = {api["value"] for api in hass_apis}
