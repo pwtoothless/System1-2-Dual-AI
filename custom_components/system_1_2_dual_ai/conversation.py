@@ -873,6 +873,52 @@ class DualModelConversationEntity(conversation.ConversationEntity):
 
         return attrs
 
+    def _scope_text_for_entity(
+        self, user_text: str, entity_id: str, target_state: Any
+    ) -> str:
+        """Scope a compound command to the clause(s) targeting a specific entity."""
+        normalized = _normalize_text(user_text)
+        clauses = [
+            c.strip()
+            for c in re.split(
+                r"\s*(?:,|;|\band\b|\bthen\b|\balso\b)\s*",
+                normalized,
+                flags=re.IGNORECASE,
+            )
+            if c.strip()
+        ]
+        if len(clauses) <= 1:
+            return user_text
+
+        ent_reg = er.async_get(self.hass)
+        dev_reg = dr.async_get(self.hass)
+        area_reg = ar.async_get(self.hass)
+        area_name = self._get_entity_area_name(entity_id, ent_reg, dev_reg, area_reg)
+        friendly = getattr(target_state, "name", "") or ""
+        raw_label = f"{friendly} {area_name or ''} {entity_id.split('.', 1)[-1].replace('_', ' ')}"
+        entity_tokens = {
+            tok
+            for tok in re.findall(r"[a-z0-9]+", _normalize_text(raw_label).lower())
+            if len(tok) >= 2
+        }
+        if not entity_tokens:
+            return user_text
+
+        scores = [
+            sum(1 for tok in entity_tokens if re.search(rf"\b{re.escape(tok)}\b", c.lower()))
+            for c in clauses
+        ]
+        max_score = max(scores)
+        if max_score == 0:
+            return user_text
+
+        selected = [
+            c
+            for c, s in zip(clauses, scores)
+            if s == max_score or (s == 0 and re.search(r"\b(?:it|that)\b", c.lower()))
+        ]
+        return " ".join(selected) if selected else user_text
+
     async def _fetch_weather_context(self, entity_id: str) -> dict[str, Any]:
         """Collect current weather state and daily/hourly forecasts for an entity."""
         state = self.hass.states.get(entity_id)
@@ -1424,11 +1470,12 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             }
 
         if domain == "climate" and service == "set_climate":
+            scoped_text = self._scope_text_for_entity(user_text, entity_id, target_state)
             action_state = await self._execute_climate_action(
                 session,
                 entity_id,
                 target_state,
-                user_text,
+                scoped_text,
                 room_context,
                 device_context,
                 sys2_prompt,
@@ -1458,9 +1505,12 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             service_data["entity_id"] = entity_id
 
         if domain == "light":
-            light_attrs = self._extract_light_attributes(user_text, target_state)
+            scoped_text = self._scope_text_for_entity(user_text, entity_id, target_state)
+            light_attrs = self._extract_light_attributes(
+                scoped_text, target_state
+            )
             if light_attrs:
-                if service == "turn_off" and not re.search(r"\boff\b", user_text.lower()):
+                if service == "turn_off" and not re.search(r"\boff\b", scoped_text.lower()):
                     service = "turn_on"
                 if service == "turn_on":
                     service_data.update(light_attrs)
