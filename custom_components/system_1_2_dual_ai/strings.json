@@ -19,6 +19,10 @@
           "sys2_prompt": "System 2 Prompt",
           "exposed_only": "Assist-Exposed Entities Only (Recommended for security)",
           "control_granularity": "Device Control Granularity (255-option cap)",
+          "multi_action_mode": "Multi-Action Routing Mode",
+          "max_action_turns": "Max Actions Per Request (when using Max Turns mode)",
+          "use_music_assistant": "Using Music Assistant (enables queue & transfer actions)",
+          "music_assistant_players": "Music Assistant Players (optional manual override; leave empty for auto-discovery)",
           "llm_hass_api": "Control Home Assistant / AI Tools (MCP)",
           "api_key": "OpenRouter API Key",
           "url": "Ollama Generate URL"
@@ -50,6 +54,10 @@
           "sys2_prompt": "System 2 Prompt",
           "exposed_only": "Assist-Exposed Entities Only (Recommended for security)",
           "control_granularity": "Device Control Granularity (255-option cap)",
+          "multi_action_mode": "Multi-Action Routing Mode",
+          "max_action_turns": "Max Actions Per Request (when using Max Turns mode)",
+          "use_music_assistant": "Using Music Assistant (enables queue & transfer actions)",
+          "music_assistant_players": "Music Assistant Players (optional manual override; leave empty for auto-discovery)",
           "llm_hass_api": "Control Home Assistant / AI Tools (MCP)",
           "api_key": "OpenRouter API Key",
           "url": "Ollama Generate URL"

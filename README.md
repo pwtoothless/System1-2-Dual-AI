@@ -47,12 +47,11 @@ User Command ("Turn on Desk LED's in Peytons Room")
 - **Originating Device & Room Context:** Resolves both the speaking satellite device (`{device}`) and its area (`{room}`) from `device_id` and passes them to both System 1 and System 2.
 - **Light Brightness, Color & White Temperature:** Extracts percentage brightness (`brightness_pct`), warm/cool white presets (`color_temp_kelvin`), and named RGB colors (`rgb_color`) directly from your command when turning on lights—without adding extra choices to the 255-option decision budget.
 - **Live Options Flow:** Update providers, models, prompts, security scope, granularity, AI/MCP tools, and credentials from the UI at any time without removing the integration.
+- **Media Player Controls, Now-Playing & Music Assistant:** Supports `GET_MEDIA_INFO` (asking what song/artist is playing), explicit transport actions (`MEDIA_PLAY`, `MEDIA_PAUSE`, `MEDIA_NEXT`, `MEDIA_PREVIOUS`) in **Full** mode, compact `MEDIA_CONTROL` (resolved by System 2 JSON) in **Compact**/**Minimal** modes, and optional **Music Assistant** integration (`MEDIA_QUEUE` / `MEDIA_TRANSFER` for adding/removing queue items and transferring music between exposed speakers).
+- **Indoor Temperature & Humidity Sensors:** Automatically includes Assist-exposed `sensor.*` entities with `device_class` `temperature` or `humidity` as `GET_SENSOR` choices—without flooding the 255-option cap with unrelated sensors.
+- **Thermostat & Climate Controls (`SET_CLIMATE` / `GET_CLIMATE`):** Supports setting target temperatures (clamped to `min_temp`–`max_temp`), HVAC modes (`heat`, `cool`, `heat_cool`, `auto`, `dry`, `fan_only`, `off`), preset modes, and fan modes, plus querying current thermostat state.
+- **Multi-Action Requests (Multi-Turn System 1):** Supports executing multiple actions in a single request via configurable **Multi-Action Routing Mode**: `Single Action (1 turn)`, `Multi-Action (Up to Max Turns)`, or `Multi-Action (Loop until DONE)`, then summarizing all results in one System 2 response.
 - **Reactive AI Tools & MCP Client Support:** Dynamically discovers any registered Home Assistant LLM or Model Context Protocol (MCP) integrations in the UI (`Control Home Assistant / AI Tools (MCP)`) and lets System 2 invoke them during `CHAT` turns—without bloating System 1's 255-option routing budget.
-
-## Features In Progress
- - Controlling Media Players
- - Asking Temp/Humidity from Sensors inside of your Home
- - Asking for playing song from Media Players
 
 ---
 
@@ -77,10 +76,13 @@ System 1 only needs to select `TURN_ON <light.entity>`—it does **not** need se
 
 | Domain | Full Mode Actions | Compact Mode Actions | Minimal (State-Aware) Actions |
 | :--- | :--- | :--- | :--- |
-| `light`, `switch`, `climate`, `fan`, `media_player` | `TURN_ON`, `TURN_OFF`, `TOGGLE` | `TURN_ON`, `TURN_OFF` | `TURN_OFF` (if `on`) or `TURN_ON` (if `off`) |
+| `light`, `switch`, `fan` | `TURN_ON`, `TURN_OFF`, `TOGGLE` | `TURN_ON`, `TURN_OFF` | `TURN_OFF` (if `on`) or `TURN_ON` (if `off`) |
+| `climate` | `SET_CLIMATE`, `GET_CLIMATE`, `TURN_ON`, `TURN_OFF` | `SET_CLIMATE`, `GET_CLIMATE`, `TURN_OFF` | `SET_CLIMATE`, `GET_CLIMATE` |
+| `media_player` | `GET_MEDIA_INFO`, `TURN_ON`, `TURN_OFF`, `MEDIA_PLAY`, `MEDIA_PAUSE`, `MEDIA_NEXT`, `MEDIA_PREVIOUS` (+ `MEDIA_QUEUE`, `MEDIA_TRANSFER` if Music Assistant enabled) | `GET_MEDIA_INFO`, `TURN_ON`, `TURN_OFF`, `MEDIA_CONTROL` | `GET_MEDIA_INFO`, `TURN_OFF`/`TURN_ON`, `MEDIA_CONTROL` |
 | `cover` | `OPEN`, `CLOSE` | `OPEN`, `CLOSE` | `CLOSE` (if `open`) or `OPEN` (if `closed`) |
 | `script`, `scene` | `EXECUTE` (with pre-filled JSON template for parameterized scripts) | `EXECUTE` | `EXECUTE` |
 | `weather` | `GET_WEATHER` | `GET_WEATHER` | `GET_WEATHER` |
+| `sensor` (`temperature` / `humidity` only) | `GET_SENSOR` | `GET_SENSOR` | `GET_SENSOR` |
 
 ---
 
@@ -111,6 +113,10 @@ System 1 only needs to select `TURN_ON <light.entity>`—it does **not** need se
    - **System 2 Prompt:** Supports `{time}` (current local time and date).
    - **Assist-Exposed Entities Only:** Checked (`true`) by default for security.
    - **Device Control Granularity:** Choose `Full`, `Compact`, or `Minimal (State-aware single action)`.
+   - **Multi-Action Routing Mode:** Choose `Single Action (1 System 1 turn)`, `Multi-Action (Up to Max Turns)`, or `Multi-Action (Loop until DONE)` (with a 10-turn safety cap).
+   - **Max Actions Per Request:** Maximum System 1 turns (`1`–`10`, default `3`) when using `Up to Max Turns` mode.
+   - **Using Music Assistant:** Enable to unlock `MEDIA_QUEUE` / `MEDIA_TRANSFER` (and queue/transfer actions in `MEDIA_CONTROL`).
+   - **Music Assistant Players (optional):** Leave empty to auto-discover Music Assistant players, or manually select specific `media_player` entities.
    - **Control Home Assistant / AI Tools (MCP):** Optional multi-select populated dynamically from your installed Home Assistant LLM / MCP integrations (none selected by default). Selected tools are available to System 2 during `CHAT` turns.
    - **OpenRouter API Key** (shown if either provider is OpenRouter) / **Ollama Generate URL** (shown if either provider is Ollama).
 4. **Assign to a Voice Assistant:**
