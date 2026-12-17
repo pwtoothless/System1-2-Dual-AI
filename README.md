@@ -53,8 +53,6 @@ User Command ("Turn on Desk LED's in Peytons Room")
 - **Multi-Action Requests (Multi-Turn System 1):** Supports executing multiple actions in a single request via configurable **Multi-Action Routing Mode**: `Single Action (1 turn)`, `Multi-Action (Up to Max Turns)`, or `Multi-Action (Loop until DONE)`, then summarizing all results in one System 2 response.
 - **Reactive AI Tools & MCP Client Support:** Dynamically discovers any registered Home Assistant LLM or Model Context Protocol (MCP) integrations in the UI (`Control Home Assistant / AI Tools (MCP)`) and lets System 2 invoke them during `CHAT` turns—without bloating System 1's 255-option routing budget.
 
-> All items previously listed under **Features In Progress** have been implemented!
-
 ---
 
 ## Light Controls (Brightness, Color, Warm & Cool White)
