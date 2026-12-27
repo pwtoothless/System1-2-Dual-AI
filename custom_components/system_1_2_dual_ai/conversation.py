@@ -7,6 +7,7 @@ import json
 import logging
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -49,6 +50,7 @@ ACTION_SERVICE_MAP = {
 }
 
 MAX_DECISION_CHOICES = 255
+CONF_LM_STUDIO_URL = "lm_studio_url"
 
 COLOR_TEMP_PRESETS_KELVIN: dict[str, int] = {
     "warm white": 2700,
@@ -71,6 +73,17 @@ RGB_COLOR_PRESETS: dict[str, tuple[int, int, int]] = {
     "magenta": (255, 0, 255),
     "white": (255, 255, 255),
 }
+
+
+def _normalize_lm_studio_url(url: str) -> str:
+    """Normalize an LM Studio base or endpoint URL to /v1/chat/completions."""
+    stripped = url.strip().rstrip("/")
+    path = urlparse(stripped).path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        return stripped
+    if path.endswith("/v1"):
+        return f"{stripped}/chat/completions"
+    return f"{stripped}/v1/chat/completions"
 
 
 def _normalize_text(text: str) -> str:
@@ -129,6 +142,50 @@ class DualModelConversationEntity(conversation.ConversationEntity):
         """Return supported languages."""
         return "*"
 
+    async def _call_openai_chat_completions(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        model: str,
+        sys_prompt: str,
+        user_prompt: str,
+        choices_list: list[str] | None,
+        provider_label: str,
+    ) -> str:
+        """Call an OpenAI-compatible /v1/chat/completions endpoint."""
+        sys_prompt_final = sys_prompt
+        if choices_list:
+            sys_prompt_final += (
+                "\n\nAVAILABLE CHOICES:\n"
+                + "\n".join(choices_list)
+                + "\n\nReply ONLY with the exact text of one of the choices above."
+            )
+
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": sys_prompt_final},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.0,
+            "stream": False,
+        }
+        async with session.post(
+            url, json=payload, timeout=aiohttp.ClientTimeout(total=20)
+        ) as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                raise RuntimeError(
+                    f"{provider_label} HTTP {resp.status}: {body[:500]}"
+                )
+            res = await resp.json()
+            if "error" in res:
+                raise RuntimeError(str(res["error"]))
+            choices = res.get("choices") or []
+            if not choices:
+                raise RuntimeError(f"{provider_label} returned no choices")
+            return str(choices[0]["message"]["content"]).strip()
+
     async def _call_llm(
         self,
         session: aiohttp.ClientSession,
@@ -146,6 +203,19 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             url = self.config_data.get(CONF_URL)
             if not url:
                 raise ValueError("Ollama URL is not configured")
+
+            # Support users who pointed the Ollama URL at an OpenAI-compatible
+            # /v1/chat/completions endpoint (such as LM Studio or Ollama's /v1).
+            if urlparse(url.strip()).path.rstrip("/").endswith("/chat/completions"):
+                return await self._call_openai_chat_completions(
+                    session,
+                    url.strip(),
+                    model,
+                    sys_prompt,
+                    user_prompt,
+                    choices_list,
+                    provider_label="Ollama",
+                )
 
             full_prompt = f"{sys_prompt}\n\n{user_prompt}"
             if choices_list:
@@ -171,6 +241,23 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 if "error" in res:
                     raise RuntimeError(str(res["error"]))
                 return str(res.get("response", "")).strip()
+
+        if provider == "LM Studio":
+            raw_url = self.config_data.get(CONF_LM_STUDIO_URL) or self.config_data.get(
+                CONF_URL
+            )
+            if not raw_url:
+                raise ValueError("LM Studio URL is not configured")
+
+            return await self._call_openai_chat_completions(
+                session,
+                _normalize_lm_studio_url(raw_url),
+                model,
+                sys_prompt,
+                user_prompt,
+                choices_list,
+                provider_label="LM Studio",
+            )
 
         if provider == "OpenRouter":
             api_key = self.config_data.get(CONF_API_KEY)

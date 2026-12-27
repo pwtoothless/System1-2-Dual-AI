@@ -14,7 +14,11 @@ from homeassistant.helpers import selector
 
 DOMAIN = "system_1_2_dual_ai"
 
+PROVIDERS = ["Ollama", "LM Studio", "OpenRouter"]
+CONF_LM_STUDIO_URL = "lm_studio_url"
+
 DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
+DEFAULT_LM_STUDIO_URL = "http://localhost:1234/v1/chat/completions"
 DEFAULT_EXPOSED_ONLY = True
 DEFAULT_GRANULARITY = "full"
 
@@ -62,6 +66,12 @@ def _validate_models_input(
         if not parsed.scheme or not parsed.netloc:
             errors[CONF_URL] = "invalid_url"
 
+    if "LM Studio" in selected:
+        lm_url = user_input.get(CONF_LM_STUDIO_URL, "").strip()
+        parsed = urlparse(lm_url)
+        if not parsed.scheme or not parsed.netloc:
+            errors[CONF_LM_STUDIO_URL] = "invalid_lm_studio_url"
+
     return errors
 
 
@@ -94,11 +104,9 @@ class System12DualAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="user",
             data_schema=vol.Schema(
                 {
-                    vol.Required("sys1_provider", default="Ollama"): vol.In(
-                        ["Ollama", "OpenRouter"]
-                    ),
+                    vol.Required("sys1_provider", default="Ollama"): vol.In(PROVIDERS),
                     vol.Required("sys2_provider", default="OpenRouter"): vol.In(
-                        ["Ollama", "OpenRouter"]
+                        PROVIDERS
                     ),
                 }
             ),
@@ -144,6 +152,8 @@ class System12DualAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
         if "Ollama" in selected:
             schema[vol.Required(CONF_URL, default=DEFAULT_OLLAMA_URL)] = str
+        if "LM Studio" in selected:
+            schema[vol.Required(CONF_LM_STUDIO_URL, default=DEFAULT_LM_STUDIO_URL)] = str
 
         return self.async_show_form(
             step_id="models",
@@ -179,13 +189,13 @@ class System12DualAIOptionsFlow(config_entries.OptionsFlow):
                         default=opts.get(
                             "sys1_provider", data.get("sys1_provider", "Ollama")
                         ),
-                    ): vol.In(["Ollama", "OpenRouter"]),
+                    ): vol.In(PROVIDERS),
                     vol.Required(
                         "sys2_provider",
                         default=opts.get(
                             "sys2_provider", data.get("sys2_provider", "OpenRouter")
                         ),
-                    ): vol.In(["Ollama", "OpenRouter"]),
+                    ): vol.In(PROVIDERS),
                 }
             ),
         )
@@ -260,6 +270,16 @@ class System12DualAIOptionsFlow(config_entries.OptionsFlow):
                 vol.Required(
                     CONF_URL,
                     default=opts.get(CONF_URL, data.get(CONF_URL, DEFAULT_OLLAMA_URL)),
+                )
+            ] = str
+        if "LM Studio" in selected:
+            schema[
+                vol.Required(
+                    CONF_LM_STUDIO_URL,
+                    default=opts.get(
+                        CONF_LM_STUDIO_URL,
+                        data.get(CONF_LM_STUDIO_URL, DEFAULT_LM_STUDIO_URL),
+                    ),
                 )
             ] = str
 

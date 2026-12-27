@@ -37,7 +37,7 @@ User Command ("Turn on Desk LED's in Peytons Room")
 
 ## Features
 
-- **Hybrid Provider Routing:** Mix and match **Ollama** (local) and **OpenRouter** (cloud) independently for System 1 and System 2.
+- **Hybrid Provider Routing:** Mix and match **Ollama** (local), **LM Studio** (local OpenAI-compatible `/v1/chat/completions`), and **OpenRouter** (cloud) independently for System 1 and System 2.
 - **Native OpenRouter Decisions API Support:** Automatically routes decision models (`perplexity/pplx-decider*`, `liquid/d1.1`, `typesafe/*`, or any model containing `decider`/`decision`) to OpenRouter's `/api/alpha/decisions` endpoint using the structured `state` + `questions` schema.
 - **Security-First Default (`Assist-Exposed Entities Only`):** Enabled by default so System 1 can only see and control entities you explicitly expose under **Settings → Voice Assistants → Expose**.
 - **Configurable Device Control Granularity:** Choose between **Full**, **Compact**, and **Minimal (State-Aware)** action sets to stay comfortably within OpenRouter's **255-option** per-decision limit.
@@ -96,8 +96,8 @@ System 1 only needs to select `TURN_ON <light.entity>`—it does **not** need se
 
 1. Go to **Settings → Devices & Services → + Add Integration** and search for **System 1 & 2 Dual AI**.
 2. **Step 1 — Select AI Providers:**
-   - Choose `Ollama` or `OpenRouter` for **System 1 Provider (Router)**.
-   - Choose `Ollama` or `OpenRouter` for **System 2 Provider (Responder)**.
+   - Choose `Ollama`, `LM Studio`, or `OpenRouter` for **System 1 Provider (Router)**.
+   - Choose `Ollama`, `LM Studio`, or `OpenRouter` for **System 2 Provider (Responder)**.
 3. **Step 2 — Configure Models & Credentials:**
    - **System 1 Model:** e.g. `perplexity/pplx-decider-flash-v1.3:free` (OpenRouter) or `tev1-4b-decision` (Ollama).
    - **System 1 Prompt:** Supports `{room}` (resolved from the triggering Assist device's Area).
@@ -105,7 +105,7 @@ System 1 only needs to select `TURN_ON <light.entity>`—it does **not** need se
    - **System 2 Prompt:** Supports `{time}` (current local time and date).
    - **Assist-Exposed Entities Only:** Checked (`true`) by default for security.
    - **Device Control Granularity:** Choose `Full`, `Compact`, or `Minimal (State-aware single action)`.
-   - **OpenRouter API Key** (shown if either provider is OpenRouter) / **Ollama Generate URL** (shown if either provider is Ollama).
+   - **OpenRouter API Key** (shown if either provider is OpenRouter) / **Ollama Generate URL** (shown if either provider is Ollama) / **LM Studio URL** (shown if either provider is LM Studio; base URLs like `http://host:1234` or `http://host:1234/v1` are automatically normalized to `/v1/chat/completions`).
 4. **Assign to a Voice Assistant:**
    - Go to **Settings → Voice Assistants**, create or edit an assistant, and set **Conversation agent** to **System 1 & 2 Dual AI**.
 
@@ -176,7 +176,8 @@ By default, **Assist-Exposed Entities Only** is **enabled (`true`)**.
 - **"The decision model failed to respond."**
   - Check **Settings → System → Logs** for `custom_components.system_1_2_dual_ai.conversation`.
   - Verify your OpenRouter API key or Ollama URL in **Configure**.
-  - If using Ollama, ensure the endpoint ends with `/api/generate` and is reachable from the Home Assistant container.
+  - If using Ollama, ensure the endpoint ends with `/api/generate` (or `/v1/chat/completions` for OpenAI-compatible mode) and is reachable from the Home Assistant container.
+  - If using LM Studio, select **LM Studio** as the provider and use your server URL (e.g. `http://192.168.86.41:1234/v1/chat/completions`).
 - **"Action completed, but the reply generator failed."**
   - System 1 succeeded, but System 2 failed. Common causes:
     - **HTTP 404:** The configured System 2 model was deprecated or removed on OpenRouter—switch to an active model in **Configure**.

@@ -418,6 +418,108 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
         self.hass.services.async_call.assert_not_called()
         self.assertIn("not found", result.response.speech["plain"]["speech"].lower())
 
+    @staticmethod
+    def _make_mock_session(response_json: dict, status: int = 200):
+        resp = MagicMock()
+        resp.status = status
+        resp.json = AsyncMock(return_value=response_json)
+        resp.text = AsyncMock(return_value=json.dumps(response_json))
+
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=resp)
+        cm.__aexit__ = AsyncMock(return_value=False)
+
+        session = MagicMock()
+        session.post = MagicMock(return_value=cm)
+        return session
+
+    async def test_lm_studio_provider_sends_messages_and_normalizes_url(self) -> None:
+        self.entity.config_data["lm_studio_url"] = "http://127.0.0.1:1234"
+        session = self._make_mock_session(
+            {"choices": [{"message": {"content": "CHAT"}}]}
+        )
+
+        result = await self.entity._call_llm(
+            session,
+            "LM Studio",
+            "nvidia-nemotron-3.5-decision-8b-mlx",
+            "You are a smart home router.",
+            'Command: "test"',
+            choices_list=["CHAT", "TURN_ON light.kitchen (Kitchen Light)"],
+        )
+
+        self.assertEqual(result, "CHAT")
+        session.post.assert_called_once()
+        called_url = session.post.call_args.args[0]
+        called_payload = session.post.call_args.kwargs["json"]
+        self.assertEqual(called_url, "http://127.0.0.1:1234/v1/chat/completions")
+        self.assertNotIn("prompt", called_payload)
+        self.assertEqual(called_payload["model"], "nvidia-nemotron-3.5-decision-8b-mlx")
+        self.assertEqual(called_payload["temperature"], 0.0)
+        self.assertFalse(called_payload["stream"])
+        self.assertEqual(len(called_payload["messages"]), 2)
+        self.assertEqual(called_payload["messages"][0]["role"], "system")
+        self.assertIn("AVAILABLE CHOICES:", called_payload["messages"][0]["content"])
+        self.assertEqual(called_payload["messages"][1]["role"], "user")
+
+    async def test_ollama_with_chat_completions_url_sends_messages(self) -> None:
+        self.entity.config_data["url"] = "http://127.0.0.1:1234/v1/chat/completions"
+        session = self._make_mock_session(
+            {"choices": [{"message": {"content": "CHAT"}}]}
+        )
+
+        result = await self.entity._call_llm(
+            session,
+            "Ollama",
+            "nvidia-nemotron-3.5-decision-8b-mlx",
+            "You are a smart home router.",
+            'Command: "test"',
+            choices_list=["CHAT"],
+        )
+
+        self.assertEqual(result, "CHAT")
+        called_url = session.post.call_args.args[0]
+        called_payload = session.post.call_args.kwargs["json"]
+        self.assertEqual(called_url, "http://127.0.0.1:1234/v1/chat/completions")
+        self.assertIn("messages", called_payload)
+        self.assertNotIn("prompt", called_payload)
+
+    async def test_ollama_with_generate_url_keeps_native_prompt_payload(self) -> None:
+        self.entity.config_data["url"] = "http://127.0.0.1:11434/api/generate"
+        session = self._make_mock_session({"response": "CHAT"})
+
+        result = await self.entity._call_llm(
+            session,
+            "Ollama",
+            "tev1-4b-decision",
+            "You are a smart home router.",
+            'Command: "test"',
+            choices_list=["CHAT"],
+        )
+
+        self.assertEqual(result, "CHAT")
+        called_url = session.post.call_args.args[0]
+        called_payload = session.post.call_args.kwargs["json"]
+        self.assertEqual(called_url, "http://127.0.0.1:11434/api/generate")
+        self.assertIn("prompt", called_payload)
+        self.assertNotIn("messages", called_payload)
+        self.assertEqual(called_payload["options"], {"temperature": 0.0})
+
+    def test_normalize_lm_studio_url(self) -> None:
+        norm = conv_module._normalize_lm_studio_url
+        self.assertEqual(
+            norm("http://192.168.1.10:1234"),
+            "http://192.168.1.10:1234/v1/chat/completions",
+        )
+        self.assertEqual(
+            norm("http://192.168.1.10:1234/v1/"),
+            "http://192.168.1.10:1234/v1/chat/completions",
+        )
+        self.assertEqual(
+            norm("http://192.168.1.10:1234/v1/chat/completions"),
+            "http://192.168.1.10:1234/v1/chat/completions",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
