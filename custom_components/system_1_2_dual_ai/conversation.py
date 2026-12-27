@@ -76,6 +76,7 @@ MAX_TOOL_ITERATIONS = 5
 DEFAULT_MULTI_ACTION_MODE = "max_turns"
 DEFAULT_MAX_ACTION_TURNS = 3
 MAX_UNTIL_DONE_SAFETY_TURNS = 10
+ERROR_SPEECH = "An error has occurred, please check Home Assistant Logs."
 
 NO_ACTION_CHAT_TOOLS_GUARD = (
     "IMPORTANT: No smart home device action was executed by the router on this turn. "
@@ -472,6 +473,8 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 return choices[0]["message"]
 
         used_tools = False
+        had_tool_error = False
+        tool_history: list[dict[str, Any]] = []
         for iteration in range(1, MAX_TOOL_ITERATIONS + 1):
             msg = await _post_chat(include_tools=True)
             tool_calls = msg.get("tool_calls") or []
@@ -480,16 +483,30 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 reply = _strip_thinking(raw_content)
                 if not reply:
                     reasoning_chars = len(str(msg.get("reasoning_content") or "").strip())
+                    if had_tool_error or not used_tools:
+                        _LOGGER.error(
+                            "System 2 (%s model '%s') returned empty reply content "
+                            "after %s iteration(s) (used_tools=%s, had_tool_error=%s, "
+                            "reasoning_chars=%s, tool_history=%s).",
+                            provider,
+                            model,
+                            iteration,
+                            used_tools,
+                            had_tool_error,
+                            reasoning_chars,
+                            tool_history,
+                        )
+                        return ERROR_SPEECH
                     _LOGGER.warning(
                         "System 2 (%s model '%s') returned empty reply content after "
-                        "%s tool iteration(s) (used_tools=%s, reasoning_chars=%s).",
+                        "%s tool iteration(s) with successful tools (reasoning_chars=%s).",
                         provider,
                         model,
                         iteration,
-                        used_tools,
                         reasoning_chars,
                     )
-                return reply or ("Done." if used_tools else "")
+                    return "Done."
+                return reply
 
             used_tools = True
             assistant_msg: dict[str, Any] = {
@@ -521,6 +538,20 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     fn.get("arguments"),
                     tc_id,
                 )
+                entry_error = bool(res_payload.get("error")) or (
+                    isinstance(res_payload.get("data"), dict)
+                    and bool(res_payload["data"].get("error"))
+                )
+                if entry_error:
+                    had_tool_error = True
+                tool_history.append(
+                    {
+                        "tool": fn_name,
+                        "iteration": iteration,
+                        "error": entry_error,
+                        "summary": str(res_payload.get("error") or res_payload.get("data") or "")[:200],
+                    }
+                )
                 tool_msg: dict[str, Any] = {
                     "role": "tool",
                     "content": json.dumps(res_payload, default=str),
@@ -529,15 +560,17 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     tool_msg["tool_call_id"] = tc_id
                 messages.append(tool_msg)
 
-        _LOGGER.warning(
-            "System 2 (%s model '%s') hit MAX_TOOL_ITERATIONS (%s) without producing "
-            "a final text response.",
+        _LOGGER.error(
+            "System 2 (%s model '%s') exhausted MAX_TOOL_ITERATIONS (%s) without "
+            "producing a final reply (had_tool_error=%s, tool_history=%s). "
+            "Aborting instead of retrying without tools.",
             provider,
             model,
             MAX_TOOL_ITERATIONS,
+            had_tool_error,
+            tool_history,
         )
-        final_msg = await _post_chat(include_tools=False)
-        return _strip_thinking(str(final_msg.get("content") or "")) or "Done."
+        return ERROR_SPEECH
 
     async def _call_llm(
         self,
@@ -1929,7 +1962,7 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     err,
                 )
                 if not turn_results:
-                    intent_response.async_set_speech("The decision model failed to respond.")
+                    intent_response.async_set_speech(ERROR_SPEECH)
                     return conversation.ConversationResult(
                         response=intent_response,
                         conversation_id=user_input.conversation_id,
@@ -2000,7 +2033,18 @@ class DualModelConversationEntity(conversation.ConversationEntity):
 
             # Parameterized scripts already produce a direct System 2 reply when single-turn.
             if result.get("kind") == "script" and max_turns == 1:
-                intent_response.async_set_speech(result.get("direct_reply", "Done."))
+                direct_reply = (result.get("direct_reply") or "").strip()
+                if not direct_reply:
+                    if (result.get("action_state") or {}).get("status") == "error":
+                        _LOGGER.error(
+                            "Script turn failed without a reply for command %r: %s",
+                            user_input.text,
+                            result.get("action_state"),
+                        )
+                        direct_reply = ERROR_SPEECH
+                    else:
+                        direct_reply = "Done."
+                intent_response.async_set_speech(direct_reply)
                 return conversation.ConversationResult(
                     response=intent_response,
                     conversation_id=user_input.conversation_id,
@@ -2124,7 +2168,11 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 user_input.text,
                 err,
             )
-            spoken_reply = "Action completed, but the reply generator failed."
+            spoken_reply = (
+                ERROR_SPEECH
+                if (is_chat or not turn_results)
+                else "Action completed, but the reply generator failed."
+            )
 
         intent_response.async_set_speech(spoken_reply)
         return conversation.ConversationResult(

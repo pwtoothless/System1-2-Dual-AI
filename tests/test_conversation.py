@@ -1482,6 +1482,140 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(tool_err_res["error"])
         self.assertTrue(any("reported an error" in m for m in cm.output))
 
+    async def test_tool_loop_exhaustion_and_errors_return_error_speech(self) -> None:
+        llm_api = MagicMock()
+        llm_api.tools = []
+        llm_api.async_call_tool = AsyncMock(
+            return_value=MagicMock(data={"error": "No entities matched"}, error=True)
+        )
+
+        # Always emit a failing tool call so MAX_TOOL_ITERATIONS is exhausted
+        looping_resp = {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_loop",
+                                "type": "function",
+                                "function": {
+                                    "name": "HassTurnOn",
+                                    "arguments": '{"name": "light", "area": "Living Room"}',
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+
+        posted = 0
+
+        class _FakeResp:
+            def __init__(self, body: dict) -> None:
+                self.status = 200
+                self._body = body
+
+            async def json(self) -> dict:
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _FakeSession:
+            def post(self, url: str, headers=None, json=None, timeout=None):
+                nonlocal posted
+                posted += 1
+                return _FakeResp(looping_resp)
+
+        with self.assertLogs(conv_module._LOGGER, level="ERROR") as cm:
+            reply = await self.entity._run_tool_loop(
+                _FakeSession(),
+                "LM Studio",
+                "http://127.0.0.1:1234/v1/chat/completions",
+                None,
+                "lfm3-1.7b-mlx",
+                "sys",
+                "user",
+                [{"type": "function", "function": {"name": "HassTurnOn"}}],
+                llm_api,
+            )
+
+        self.assertEqual(reply, conv_module.ERROR_SPEECH)
+        # Should stop right after MAX_TOOL_ITERATIONS instead of making an extra tool-less call
+        self.assertEqual(posted, conv_module.MAX_TOOL_ITERATIONS)
+        self.assertTrue(
+            any("MAX_TOOL_ITERATIONS" in m and "HassTurnOn" in m for m in cm.output)
+        )
+
+        # Empty reply after a tool error also returns ERROR_SPEECH instead of "Done."
+        responses = [
+            looping_resp,
+            {"choices": [{"message": {"content": ""}}]},
+        ]
+
+        class _EmptyAfterErrorSession:
+            def post(self, url: str, headers=None, json=None, timeout=None):
+                return _FakeResp(responses.pop(0))
+
+        with self.assertLogs(conv_module._LOGGER, level="ERROR") as cm:
+            reply2 = await self.entity._run_tool_loop(
+                _EmptyAfterErrorSession(),
+                "LM Studio",
+                "http://127.0.0.1:1234/v1/chat/completions",
+                None,
+                "lfm3-1.7b-mlx",
+                "sys",
+                "user",
+                [{"type": "function", "function": {"name": "HassTurnOn"}}],
+                llm_api,
+            )
+
+        self.assertEqual(reply2, conv_module.ERROR_SPEECH)
+        self.assertTrue(any("had_tool_error=True" in m for m in cm.output))
+
+        # System 2 failure on a CHAT turn returns ERROR_SPEECH (not "Action completed...")
+        async def _fake_chat_then_boom(session, provider, model, sys_prompt, user_prompt, **kwargs):
+            if "choices_list" in kwargs:
+                return "CHAT"
+            raise RuntimeError("LM Studio timeout")
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=MagicMock()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(self.entity, "_call_llm", side_effect=_fake_chat_then_boom),
+            self.assertLogs(conv_module._LOGGER, level="ERROR") as cm,
+        ):
+            res = await self.entity.async_process(ConversationInput(text="Hello"))
+
+        self.assertEqual(res.response.speech["plain"]["speech"], conv_module.ERROR_SPEECH)
+        self.assertTrue(any("System 2 Error" in m for m in cm.output))
+
+        # System 1 failure before any action returns ERROR_SPEECH
+        async def _fake_sys1_boom(session, provider, model, sys_prompt, user_prompt, **kwargs):
+            raise RuntimeError("Connection refused")
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=MagicMock()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(self.entity, "_call_llm", side_effect=_fake_sys1_boom),
+            self.assertLogs(conv_module._LOGGER, level="ERROR") as cm,
+        ):
+            res = await self.entity.async_process(ConversationInput(text="Turn on light"))
+
+        self.assertEqual(res.response.speech["plain"]["speech"], conv_module.ERROR_SPEECH)
+        self.assertTrue(any("System 1 Error" in m for m in cm.output))
+
 
 if __name__ == "__main__":
     unittest.main()

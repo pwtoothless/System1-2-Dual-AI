@@ -187,15 +187,15 @@ By default, **Assist-Exposed Entities Only** is **enabled (`true`)**.
 
 ## Troubleshooting
 
-- **"The decision model failed to respond."**
-  - Check **Settings → System → Logs** for `custom_components.system_1_2_dual_ai.conversation`.
-  - Verify your OpenRouter API key or Ollama URL in **Configure**.
-  - If using Ollama, ensure the endpoint ends with `/api/generate` (or `/v1/chat/completions` for OpenAI-compatible mode) and is reachable from the Home Assistant container.
-  - If using LM Studio, select **LM Studio** as the provider and use your server URL (e.g. `http://192.168.86.41:1234/v1/chat/completions`).
+- **"An error has occurred, please check Home Assistant Logs."**
+  - Returned whenever System 1 fails before any action runs, System 2 fails on a `CHAT` turn (when no action executed), or System 2's tool-calling loop exhausts its retry limit (`5` iterations) or returns an empty reply after a tool error—replacing the previous silent `"Done."` fallback.
+  - Check **Settings → System → Logs** for `custom_components.system_1_2_dual_ai.conversation` for the full provider, model, command, and tool history details.
+  - Common causes:
+    - **Ollama / LM Studio unreachable or HTTP error:** Verify the server URL is reachable from Home Assistant and the model name is loaded.
+    - **OpenRouter HTTP 404 / 429:** Switch to an active model (404) or avoid rate-limited `:free` models (429).
+    - **Tool loop exhausted:** A small System 2 model kept retrying invalid tool arguments (e.g., passing `name: "light"` instead of `domain: ["light"]` to `HassTurnOn`). Switch to a stronger tool-calling model or disable **AI Tools (MCP)** if you only want System 2 to answer questions and summarize System 1 actions.
 - **"Action completed, but the reply generator failed."**
-  - System 1 succeeded, but System 2 failed. Common causes:
-    - **HTTP 404:** The configured System 2 model was deprecated or removed on OpenRouter—switch to an active model in **Configure**.
-    - **HTTP 429:** A `:free` OpenRouter model hit an upstream shared rate limit—retry shortly or switch to a paid/BYOK or local Ollama model.
+  - System 1 executed a device action, but System 2 threw an error while summarizing the result. Check **Settings → System → Logs** for the System 2 HTTP/timeout error.
 - **Assistant says a device was turned on, but nothing happened:**
   - Ensure the target entity is not `unavailable` in Home Assistant and is exposed to Assist (when **Assist-Exposed Entities Only** is enabled).
   - Check **Settings → System → Logs** for `custom_components.system_1_2_dual_ai.conversation` to see whether System 1 routed the command to `CHAT`, returned empty content (common when a reasoning model puts text in `reasoning_content` or hits `max_tokens`), emitted trailing rambling text after a choice, or had a System 2 tool call fail.
