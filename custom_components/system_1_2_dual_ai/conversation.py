@@ -7,6 +7,7 @@ import json
 import logging
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -69,6 +70,7 @@ ACTION_SERVICE_MAP = {
 }
 
 MAX_DECISION_CHOICES = 255
+CONF_LM_STUDIO_URL = "lm_studio_url"
 MAX_TOOL_ITERATIONS = 5
 DEFAULT_MULTI_ACTION_MODE = "max_turns"
 DEFAULT_MAX_ACTION_TURNS = 3
@@ -110,6 +112,17 @@ RGB_COLOR_PRESETS: dict[str, tuple[int, int, int]] = {
     "magenta": (255, 0, 255),
     "white": (255, 255, 255),
 }
+
+
+def _normalize_lm_studio_url(url: str) -> str:
+    """Normalize an LM Studio base or endpoint URL to /v1/chat/completions."""
+    stripped = url.strip().rstrip("/")
+    path = urlparse(stripped).path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        return stripped
+    if path.endswith("/v1"):
+        return f"{stripped}/chat/completions"
+    return f"{stripped}/v1/chat/completions"
 
 
 def _normalize_text(text: str) -> str:
@@ -234,6 +247,51 @@ class DualModelConversationEntity(conversation.ConversationEntity):
         """Return supported languages."""
         return "*"
 
+    async def _call_openai_chat_completions(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        model: str,
+        sys_prompt: str,
+        user_prompt: str,
+        choices_list: list[str] | None,
+        provider_label: str,
+    ) -> str:
+        """Call an OpenAI-compatible /v1/chat/completions endpoint."""
+        sys_prompt_final = sys_prompt
+        if choices_list:
+            sys_prompt_final += (
+                "\n\nAVAILABLE CHOICES:\n"
+                + "\n".join(choices_list)
+                + "\n\nReply ONLY with the exact text of one of the choices above."
+            )
+
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": sys_prompt_final},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.0,
+            "stream": False,
+        }
+        async with session.post(
+            url, json=payload, timeout=aiohttp.ClientTimeout(total=20)
+        ) as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                raise RuntimeError(
+                    f"{provider_label} HTTP {resp.status}: {body[:500]}"
+                )
+            res = await resp.json()
+            if "error" in res:
+                raise RuntimeError(str(res["error"]))
+            choices = res.get("choices") or []
+            if not choices:
+                raise RuntimeError(f"{provider_label} returned no choices")
+            raw = str(choices[0]["message"]["content"]).strip()
+            return raw if choices_list else _strip_thinking(raw)
+
     async def _run_tool_loop(
         self,
         session: aiohttp.ClientSession,
@@ -246,7 +304,7 @@ class DualModelConversationEntity(conversation.ConversationEntity):
         formatted_tools: list[dict[str, Any]],
         llm_api: llm.APIInstance,
     ) -> str:
-        """Run a multi-turn tool-calling chat loop against OpenRouter or Ollama."""
+        """Run a multi-turn tool-calling chat loop against OpenRouter, Ollama, or LM Studio."""
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_prompt},
@@ -290,7 +348,7 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     return res.get("message") or {}
                 choices = res.get("choices") or []
                 if not choices:
-                    raise RuntimeError("OpenRouter returned no choices")
+                    raise RuntimeError(f"{provider} returned no choices")
                 return choices[0]["message"]
 
         used_tools = False
@@ -304,7 +362,11 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             used_tools = True
             assistant_msg: dict[str, Any] = {
                 "role": "assistant",
-                "content": msg.get("content") if provider == "OpenRouter" else (msg.get("content") or ""),
+                "content": (
+                    msg.get("content")
+                    if provider != "Ollama"
+                    else (msg.get("content") or "")
+                ),
                 "tool_calls": tool_calls,
             }
             messages.append(assistant_msg)
@@ -322,7 +384,7 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     "role": "tool",
                     "content": json.dumps(res_payload, default=str),
                 }
-                if provider == "OpenRouter":
+                if provider != "Ollama":
                     tool_msg["tool_call_id"] = tc_id
                 messages.append(tool_msg)
 
@@ -357,6 +419,31 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             url = self.config_data.get(CONF_URL)
             if not url:
                 raise ValueError("Ollama URL is not configured")
+
+            # Support users who pointed the Ollama URL at an OpenAI-compatible
+            # /v1/chat/completions endpoint (such as LM Studio or Ollama's /v1).
+            if urlparse(url.strip()).path.rstrip("/").endswith("/chat/completions"):
+                if formatted_tools and llm_api is not None:
+                    return await self._run_tool_loop(
+                        session,
+                        "LM Studio",
+                        url.strip(),
+                        None,
+                        model,
+                        effective_sys_prompt,
+                        user_prompt,
+                        formatted_tools,
+                        llm_api,
+                    )
+                return await self._call_openai_chat_completions(
+                    session,
+                    url.strip(),
+                    model,
+                    effective_sys_prompt,
+                    user_prompt,
+                    choices_list,
+                    provider_label="Ollama",
+                )
 
             if formatted_tools and llm_api is not None:
                 stripped_url = url.rstrip("/")
@@ -402,6 +489,36 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     raise RuntimeError(str(res["error"]))
                 raw = str(res.get("response", "")).strip()
                 return raw if choices_list else _strip_thinking(raw)
+
+        if provider == "LM Studio":
+            raw_url = self.config_data.get(CONF_LM_STUDIO_URL) or self.config_data.get(
+                CONF_URL
+            )
+            if not raw_url:
+                raise ValueError("LM Studio URL is not configured")
+
+            normalized_url = _normalize_lm_studio_url(raw_url)
+            if formatted_tools and llm_api is not None:
+                return await self._run_tool_loop(
+                    session,
+                    "LM Studio",
+                    normalized_url,
+                    None,
+                    model,
+                    effective_sys_prompt,
+                    user_prompt,
+                    formatted_tools,
+                    llm_api,
+                )
+            return await self._call_openai_chat_completions(
+                session,
+                normalized_url,
+                model,
+                effective_sys_prompt,
+                user_prompt,
+                choices_list,
+                provider_label="LM Studio",
+            )
 
         if provider == "OpenRouter":
             api_key = self.config_data.get(CONF_API_KEY)
