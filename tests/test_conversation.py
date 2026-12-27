@@ -539,6 +539,7 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
 
     async def test_lm_studio_provider_sends_messages_and_normalizes_url(self) -> None:
         self.entity.config_data["lm_studio_url"] = "http://127.0.0.1:1234"
+        self.entity.config_data["sys1_structured_output"] = False
         session = self._make_mock_session(
             {"choices": [{"message": {"content": "CHAT"}}]}
         )
@@ -570,6 +571,7 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
 
     async def test_lm_studio_decision_uses_first_non_empty_line_on_looping_output(self) -> None:
         self.entity.config_data["lm_studio_url"] = "http://127.0.0.1:1234"
+        self.entity.config_data["sys1_structured_output"] = False
         session = self._make_mock_session(
             {
                 "choices": [
@@ -595,6 +597,7 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
 
     async def test_ollama_with_chat_completions_url_sends_messages(self) -> None:
         self.entity.config_data["url"] = "http://127.0.0.1:1234/v1/chat/completions"
+        self.entity.config_data["sys1_structured_output"] = False
         session = self._make_mock_session(
             {"choices": [{"message": {"content": "CHAT"}}]}
         )
@@ -617,6 +620,7 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
 
     async def test_ollama_with_generate_url_keeps_native_prompt_payload(self) -> None:
         self.entity.config_data["url"] = "http://127.0.0.1:11434/api/generate"
+        self.entity.config_data["sys1_structured_output"] = False
         session = self._make_mock_session({"response": "CHAT"})
 
         result = await self.entity._call_llm(
@@ -1374,6 +1378,382 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
         await conv_module.async_setup_entry(self.hass, entry, added.extend)
         self.assertEqual(len(added), 1)
         self.assertEqual(added[0]._attr_name, "Bedroom Hub")
+
+    async def test_default_prompts_and_chat_no_action_guard(self) -> None:
+        self.assertEqual(self.entity.default_sys1, cf_module.DEFAULT_SYS1)
+        self.assertEqual(self.entity.default_sys2, cf_module.DEFAULT_SYS2)
+        self.assertIn("{room}", cf_module.DEFAULT_SYS1)
+        self.assertIn("{device}", cf_module.DEFAULT_SYS1)
+        self.assertIn("Never select 'CHAT'", cf_module.DEFAULT_SYS1)
+        self.assertIn("{time}", cf_module.DEFAULT_SYS2)
+        self.assertIn("never invent or claim", cf_module.DEFAULT_SYS2)
+
+        seen_sys2_prompts: list[str] = []
+
+        async def _fake_call_llm(session, provider, model, sys_prompt, user_prompt, **kwargs):
+            if "choices_list" in kwargs:
+                return "CHAT"
+            seen_sys2_prompts.append(sys_prompt)
+            return "I could not match a device action for that request."
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=MagicMock()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(self.entity, "_call_llm", side_effect=_fake_call_llm),
+        ):
+            await self.entity.async_process(ConversationInput(text="Turn on the light"))
+
+        self.assertIn("no device-control tools are available", seen_sys2_prompts[0])
+        self.assertIn("Never claim a device was turned on", seen_sys2_prompts[0])
+
+    async def test_enhanced_edge_case_logging(self) -> None:
+        self.entity.config_data["lm_studio_url"] = "http://127.0.0.1:1234"
+        empty_reasoning_session = self._make_mock_session(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {
+                            "content": "",
+                            "reasoning_content": "Thinking about which light to toggle...",
+                        },
+                    }
+                ]
+            }
+        )
+        with self.assertLogs(conv_module._LOGGER, level="WARNING") as cm:
+            res = await self.entity._call_llm(
+                empty_reasoning_session,
+                "LM Studio",
+                "lfm3-1.7b-mlx",
+                "Router",
+                "Turn on light",
+                choices_list=["CHAT", "TURN_ON light.kitchen (Kitchen Light)"],
+            )
+        self.assertEqual(res, "")
+        self.assertTrue(any("empty content" in m and "reasoning_chars=" in m for m in cm.output))
+
+        # Multi-line rambling decision logs a warning and uses the first line
+        multiline_session = self._make_mock_session(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "TURN_ON light.kitchen (Kitchen Light)\nExtra explanation"
+                        },
+                    }
+                ]
+            }
+        )
+        with self.assertLogs(conv_module._LOGGER, level="WARNING") as cm:
+            res = await self.entity._call_llm(
+                multiline_session,
+                "LM Studio",
+                "router-model",
+                "Router",
+                "Turn on light",
+                choices_list=["CHAT", "TURN_ON light.kitchen (Kitchen Light)"],
+            )
+        self.assertEqual(res, "TURN_ON light.kitchen (Kitchen Light)")
+        self.assertTrue(any("multi-line output" in m for m in cm.output))
+
+        # Empty decision string warns before falling back to CHAT
+        with self.assertLogs(conv_module._LOGGER, level="WARNING") as cm:
+            parsed = self.entity._parse_decision("", "Turn on light")
+        self.assertEqual(parsed["domain"], "chat")
+        self.assertTrue(any("empty decision" in m for m in cm.output))
+
+        # Tool returning invalid JSON args or error payload logs clear warnings
+        llm_api = MagicMock()
+        llm_api.async_call_tool = AsyncMock(
+            return_value=MagicMock(data={"error": "No entities matched"}, error=True)
+        )
+        with self.assertLogs(conv_module._LOGGER, level="WARNING") as cm:
+            bad_json_res = await conv_module._execute_llm_tool(
+                llm_api, "HassTurnOn", "{bad json", "tc-1"
+            )
+        self.assertIn("error", bad_json_res)
+        self.assertTrue(any("invalid JSON arguments" in m for m in cm.output))
+
+        with self.assertLogs(conv_module._LOGGER, level="WARNING") as cm:
+            tool_err_res = await conv_module._execute_llm_tool(
+                llm_api, "HassTurnOn", '{"name": "light"}', "tc-2"
+            )
+        self.assertTrue(tool_err_res["error"])
+        self.assertTrue(any("reported an error" in m for m in cm.output))
+
+    async def test_tool_loop_exhaustion_and_errors_return_error_speech(self) -> None:
+        llm_api = MagicMock()
+        llm_api.tools = []
+        llm_api.async_call_tool = AsyncMock(
+            return_value=MagicMock(data={"error": "No entities matched"}, error=True)
+        )
+
+        # Always emit a failing tool call so MAX_TOOL_ITERATIONS is exhausted
+        looping_resp = {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_loop",
+                                "type": "function",
+                                "function": {
+                                    "name": "HassTurnOn",
+                                    "arguments": '{"name": "light", "area": "Living Room"}',
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+
+        posted = 0
+
+        class _FakeResp:
+            def __init__(self, body: dict) -> None:
+                self.status = 200
+                self._body = body
+
+            async def json(self) -> dict:
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _FakeSession:
+            def post(self, url: str, headers=None, json=None, timeout=None):
+                nonlocal posted
+                posted += 1
+                return _FakeResp(looping_resp)
+
+        with self.assertLogs(conv_module._LOGGER, level="ERROR") as cm:
+            reply = await self.entity._run_tool_loop(
+                _FakeSession(),
+                "LM Studio",
+                "http://127.0.0.1:1234/v1/chat/completions",
+                None,
+                "lfm3-1.7b-mlx",
+                "sys",
+                "user",
+                [{"type": "function", "function": {"name": "HassTurnOn"}}],
+                llm_api,
+            )
+
+        self.assertEqual(reply, conv_module.ERROR_SPEECH)
+        # Should stop right after MAX_TOOL_ITERATIONS instead of making an extra tool-less call
+        self.assertEqual(posted, conv_module.MAX_TOOL_ITERATIONS)
+        self.assertTrue(
+            any("MAX_TOOL_ITERATIONS" in m and "HassTurnOn" in m for m in cm.output)
+        )
+
+        # Empty reply after a tool error also returns ERROR_SPEECH instead of "Done."
+        responses = [
+            looping_resp,
+            {"choices": [{"message": {"content": ""}}]},
+        ]
+
+        class _EmptyAfterErrorSession:
+            def post(self, url: str, headers=None, json=None, timeout=None):
+                return _FakeResp(responses.pop(0))
+
+        with self.assertLogs(conv_module._LOGGER, level="ERROR") as cm:
+            reply2 = await self.entity._run_tool_loop(
+                _EmptyAfterErrorSession(),
+                "LM Studio",
+                "http://127.0.0.1:1234/v1/chat/completions",
+                None,
+                "lfm3-1.7b-mlx",
+                "sys",
+                "user",
+                [{"type": "function", "function": {"name": "HassTurnOn"}}],
+                llm_api,
+            )
+
+        self.assertEqual(reply2, conv_module.ERROR_SPEECH)
+        self.assertTrue(any("had_tool_error=True" in m for m in cm.output))
+
+        # System 2 failure on a CHAT turn returns ERROR_SPEECH (not "Action completed...")
+        async def _fake_chat_then_boom(session, provider, model, sys_prompt, user_prompt, **kwargs):
+            if "choices_list" in kwargs:
+                return "CHAT"
+            raise RuntimeError("LM Studio timeout")
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=MagicMock()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(self.entity, "_call_llm", side_effect=_fake_chat_then_boom),
+            self.assertLogs(conv_module._LOGGER, level="ERROR") as cm,
+        ):
+            res = await self.entity.async_process(ConversationInput(text="Hello"))
+
+        self.assertEqual(res.response.speech["plain"]["speech"], conv_module.ERROR_SPEECH)
+        self.assertTrue(any("System 2 Error" in m for m in cm.output))
+
+        # System 1 failure before any action returns ERROR_SPEECH
+        async def _fake_sys1_boom(session, provider, model, sys_prompt, user_prompt, **kwargs):
+            raise RuntimeError("Connection refused")
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=MagicMock()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(self.entity, "_call_llm", side_effect=_fake_sys1_boom),
+            self.assertLogs(conv_module._LOGGER, level="ERROR") as cm,
+        ):
+            res = await self.entity.async_process(ConversationInput(text="Turn on light"))
+
+        self.assertEqual(res.response.speech["plain"]["speech"], conv_module.ERROR_SPEECH)
+        self.assertTrue(any("System 1 Error" in m for m in cm.output))
+
+    async def test_structured_output_for_system1_and_fallback(self) -> None:
+        self.entity.config_data["lm_studio_url"] = "http://127.0.0.1:1234"
+        self.entity.config_data["sys1_structured_output"] = True
+        choices = ["CHAT", "TURN_ON light.kitchen (Kitchen Light)"]
+
+        # 1) LM Studio structured output sends response_format JSON schema enum and parses choice
+        structured_session = self._make_mock_session(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": '{"choice": "TURN_ON light.kitchen (Kitchen Light)"}'
+                        },
+                    }
+                ]
+            }
+        )
+        res = await self.entity._call_llm(
+            structured_session,
+            "LM Studio",
+            "nvidia-nemotron-3.5-decision-8b-mlx",
+            "Router",
+            'Command: "Turn on kitchen light"',
+            choices_list=choices,
+        )
+        self.assertEqual(res, "TURN_ON light.kitchen (Kitchen Light)")
+        sent_payload = structured_session.post.call_args.kwargs["json"]
+        self.assertIn("response_format", sent_payload)
+        self.assertNotIn("stop", sent_payload)
+        self.assertEqual(
+            sent_payload["response_format"]["json_schema"]["schema"]["properties"][
+                "choice"
+            ]["enum"],
+            choices,
+        )
+
+        # 2) HTTP 400 rejecting response_format falls back cleanly to plain-text mode
+        class _FakeResp:
+            def __init__(self, status: int, body: dict | str) -> None:
+                self.status = status
+                self._body = body
+
+            async def json(self):
+                return self._body
+
+            async def text(self):
+                return self._body if isinstance(self._body, str) else json.dumps(self._body)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        sent_payloads: list[dict] = []
+        resp_queue = [
+            _FakeResp(400, "response_format not supported"),
+            _FakeResp(200, {"choices": [{"message": {"content": "CHAT"}}]}),
+        ]
+
+        class _FallbackSession:
+            def post(self, url, **kwargs):
+                sent_payloads.append(kwargs["json"])
+                return resp_queue.pop(0)
+
+        with self.assertLogs(conv_module._LOGGER, level="WARNING") as cm:
+            fallback_res = await self.entity._call_llm(
+                _FallbackSession(),
+                "LM Studio",
+                "legacy-model",
+                "Router",
+                'Command: "Hello"',
+                choices_list=choices,
+            )
+        self.assertEqual(fallback_res, "CHAT")
+        self.assertEqual(len(sent_payloads), 2)
+        self.assertIn("response_format", sent_payloads[0])
+        self.assertNotIn("response_format", sent_payloads[1])
+        self.assertEqual(sent_payloads[1]["stop"], ["\n", "</think>"])
+        self.assertTrue(any("rejected structured output" in m for m in cm.output))
+
+        # 3) Ollama native /api/generate sends format JSON schema and parses response
+        self.entity.config_data["url"] = "http://127.0.0.1:11434/api/generate"
+        ollama_session = self._make_mock_session(
+            {"response": '{"choice": "TURN_ON light.kitchen (Kitchen Light)"}'}
+        )
+        ollama_res = await self.entity._call_llm(
+            ollama_session,
+            "Ollama",
+            "tev1-4b-decision",
+            "Router",
+            'Command: "Turn on kitchen light"',
+            choices_list=choices,
+        )
+        self.assertEqual(ollama_res, "TURN_ON light.kitchen (Kitchen Light)")
+        ollama_payload = ollama_session.post.call_args.kwargs["json"]
+        self.assertIn("format", ollama_payload)
+        self.assertEqual(ollama_payload["format"]["properties"]["choice"]["enum"], choices)
+
+        # 4) Config flow includes sys1_structured_output checkbox
+        flow = cf_module.System12DualAIConfigFlow()
+        flow.hass = MagicMock()
+        flow.hass.states = _FakeStates([])
+        flow.providers = {"sys1_provider": "LM Studio", "sys2_provider": "LM Studio"}
+        shown: list[dict] = []
+        flow.async_show_form = lambda **kwargs: shown.append(kwargs) or kwargs
+        with patch.object(cf_module.llm, "async_get_apis", return_value=[]):
+            await flow.async_step_models()
+        self.assertIn("sys1_structured_output", shown[0]["data_schema"])
+
+    def test_strings_and_translations_sync_and_mcp_system2_label(self) -> None:
+        strings_path = (
+            REPO_ROOT / "custom_components" / "system_1_2_dual_ai" / "strings.json"
+        )
+        en_path = (
+            REPO_ROOT
+            / "custom_components"
+            / "system_1_2_dual_ai"
+            / "translations"
+            / "en.json"
+        )
+        strings = json.loads(strings_path.read_text(encoding="utf-8"))
+        en = json.loads(en_path.read_text(encoding="utf-8"))
+        self.assertEqual(strings, en)
+
+        for section in ("config", "options"):
+            step = strings[section]["step"]["models"]
+            label = step["data"]["llm_hass_api"]
+            desc = step["data_description"]["llm_hass_api"]
+            self.assertIn("System 2", label)
+            self.assertIn("not System 1", label)
+            self.assertIn("System 2", desc)
+            self.assertIn("System 1 never calls MCP tools", desc)
 
 
 if __name__ == "__main__":

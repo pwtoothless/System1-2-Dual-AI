@@ -22,6 +22,7 @@ DEFAULT_NAME = "System 1 & 2 Dual AI"
 
 PROVIDERS = ["Ollama", "LM Studio", "OpenRouter"]
 CONF_LM_STUDIO_URL = "lm_studio_url"
+CONF_SYS1_STRUCTURED_OUTPUT = "sys1_structured_output"
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
 DEFAULT_LM_STUDIO_URL = "http://localhost:1234/v1/chat/completions"
@@ -30,6 +31,7 @@ DEFAULT_GRANULARITY = "full"
 DEFAULT_MULTI_ACTION_MODE = "max_turns"
 DEFAULT_MAX_ACTION_TURNS = 3
 DEFAULT_USE_MUSIC_ASSISTANT = False
+DEFAULT_SYS1_STRUCTURED_OUTPUT = True
 
 GRANULARITY_OPTIONS = [
     selector.SelectOptionDict(
@@ -60,16 +62,30 @@ MULTI_ACTION_MODE_OPTIONS = [
     ),
 ]
 DEFAULT_SYS1 = (
-    "You are a smart home router. The user is in the '{room}' speaking via '{device}'. "
-    "Pick the most appropriate action from the choices to fulfill the command. "
-    "If the user asks a general question, select 'CHAT'."
+    "You are a fast, deterministic smart home command router. "
+    "The user is in '{room}' speaking via '{device}'. "
+    "Choose the single best action from AVAILABLE CHOICES to fulfill the user's request. "
+    "If the user refers to a device without naming a room (for example, 'the light' or "
+    "'the fan'), prefer matching devices located in '{room}'. "
+    "Match natural phrasing and synonyms (such as 'lamp', 'lights', 'turn up', or "
+    "'switch off') to the closest available choice. "
+    "Select 'CHAT' ONLY for general questions, greetings, external-tool requests, or "
+    "requests that cannot be fulfilled by any available device, script, scene, weather, "
+    "sensor, climate, or media choice. "
+    "Never select 'CHAT' when an available choice can directly fulfill a smart home command."
 )
 DEFAULT_SYS2 = (
-    "You are a helpful smart home AI. The current time is {time}. "
+    "You are a helpful, concise smart home assistant. "
+    "The current time is {time}. "
     "The user is in '{room}' speaking via '{device}'. "
-    "If the user asked a question, answer it concisely. "
-    "If the user issued a device command, summarize the Action State into a natural, "
-    "single-sentence spoken reply."
+    "Follow the provided context strictly and keep replies natural and brief for voice output. "
+    "When Action State or Multi-Action Results are provided, summarize what actually "
+    "succeeded or failed in a single concise sentence. "
+    "When Weather Data, Sensor Data, Media Player Data, or Climate Data is provided, "
+    "answer using only those values. "
+    "When no Action State is provided (a CHAT turn), answer concisely or use any "
+    "available tools—never invent or claim that a smart home device was changed unless "
+    "a tool call or Action State confirms it succeeded."
 )
 
 
@@ -194,6 +210,10 @@ class System12DualAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Optional("sys1_prompt", default=DEFAULT_SYS1): selector.TextSelector(
                 selector.TextSelectorConfig(multiline=True)
             ),
+            vol.Optional(
+                CONF_SYS1_STRUCTURED_OUTPUT,
+                default=DEFAULT_SYS1_STRUCTURED_OUTPUT,
+            ): bool,
             vol.Required("sys2_model", default="anthropic/claude-3.5-sonnet"): str,
             vol.Optional("sys2_prompt", default=DEFAULT_SYS2): selector.TextSelector(
                 selector.TextSelectorConfig(multiline=True)
@@ -349,6 +369,16 @@ class System12DualAIOptionsFlow(config_entries.OptionsFlow):
                 "sys1_prompt",
                 default=opts.get("sys1_prompt", data.get("sys1_prompt", DEFAULT_SYS1)),
             ): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
+            vol.Optional(
+                CONF_SYS1_STRUCTURED_OUTPUT,
+                default=opts.get(
+                    CONF_SYS1_STRUCTURED_OUTPUT,
+                    data.get(
+                        CONF_SYS1_STRUCTURED_OUTPUT,
+                        DEFAULT_SYS1_STRUCTURED_OUTPUT,
+                    ),
+                ),
+            ): bool,
             vol.Required(
                 "sys2_model",
                 default=opts.get(

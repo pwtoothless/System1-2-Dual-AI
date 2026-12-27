@@ -71,11 +71,27 @@ ACTION_SERVICE_MAP = {
 
 MAX_DECISION_CHOICES = 255
 CONF_LM_STUDIO_URL = "lm_studio_url"
+CONF_SYS1_STRUCTURED_OUTPUT = "sys1_structured_output"
 DEFAULT_NAME = "System 1 & 2 Dual AI"
+DEFAULT_SYS1_STRUCTURED_OUTPUT = True
 MAX_TOOL_ITERATIONS = 5
 DEFAULT_MULTI_ACTION_MODE = "max_turns"
 DEFAULT_MAX_ACTION_TURNS = 3
 MAX_UNTIL_DONE_SAFETY_TURNS = 10
+ERROR_SPEECH = "An error has occurred, please check Home Assistant Logs."
+
+NO_ACTION_CHAT_TOOLS_GUARD = (
+    "IMPORTANT: No smart home device action was executed by the router on this turn. "
+    "Only claim a device was changed if a tool call in this turn explicitly succeeds. "
+    "If the user asked to control a device and tool execution fails, report that failure "
+    "clearly instead of assuming success."
+)
+NO_ACTION_NO_TOOLS_GUARD = (
+    "IMPORTANT: No smart home device action was executed and no device-control tools are "
+    "available on this turn. Never claim a device was turned on, off, or modified. "
+    "If the user asked to control a device, politely explain that you could not match or "
+    "perform that action; otherwise answer their question concisely."
+)
 
 CLIMATE_HVAC_SYNONYMS: dict[str, str] = {
     "heat/cool": "heat_cool",
@@ -142,6 +158,40 @@ def _strip_thinking(text: str) -> str:
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
 
 
+def _build_decision_json_schema(choices_list: list[str]) -> dict[str, Any]:
+    """Build a strict JSON Schema constraining System 1 to an exact choice enum."""
+    return {
+        "type": "object",
+        "properties": {
+            "choice": {
+                "type": "string",
+                "enum": list(choices_list),
+            }
+        },
+        "required": ["choice"],
+        "additionalProperties": False,
+    }
+
+
+def _extract_structured_choice(raw: str) -> str | None:
+    """Extract the 'choice' value from a structured JSON decision response, if present."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    if not cleaned.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(cleaned)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if isinstance(parsed, dict) and isinstance(parsed.get("choice"), str):
+        return parsed["choice"].strip()
+    return None
+
+
 def _format_llm_tool(
     tool: llm.Tool, custom_serializer: Any = None
 ) -> dict[str, Any]:
@@ -180,13 +230,25 @@ async def _execute_llm_tool(
         try:
             parsed = json.loads(raw_args)
         except json.JSONDecodeError as err:
+            _LOGGER.warning(
+                "System 2 tool '%s' received invalid JSON arguments: %s (raw=%r)",
+                tool_name,
+                err,
+                raw_args[:200],
+            )
             return {"error": f"Invalid JSON arguments for {tool_name}: {err}"}
         if not isinstance(parsed, dict):
+            _LOGGER.warning(
+                "System 2 tool '%s' expected JSON object arguments but got %s",
+                tool_name,
+                type(parsed).__name__,
+            )
             return {"error": f"Tool arguments for {tool_name} must be a JSON object."}
         tool_args = parsed
     else:
         tool_args = {}
 
+    arg_keys = sorted(tool_args.keys())
     try:
         result = await llm_api.async_call_tool(
             llm.ToolInput(
@@ -196,10 +258,37 @@ async def _execute_llm_tool(
             )
         )
         if hasattr(result, "data"):
-            return {"data": result.data, "error": getattr(result, "error", False)}
+            is_error = bool(getattr(result, "error", False))
+            if is_error:
+                _LOGGER.warning(
+                    "System 2 tool '%s' reported an error (arg_keys=%s): %s",
+                    tool_name,
+                    arg_keys,
+                    str(result.data)[:300],
+                )
+            elif isinstance(result.data, dict) and result.data.get("error"):
+                _LOGGER.warning(
+                    "System 2 tool '%s' returned an error payload (arg_keys=%s): %s",
+                    tool_name,
+                    arg_keys,
+                    str(result.data)[:300],
+                )
+            return {"data": result.data, "error": is_error}
+        if isinstance(result, dict) and result.get("error"):
+            _LOGGER.warning(
+                "System 2 tool '%s' returned an error payload (arg_keys=%s): %s",
+                tool_name,
+                arg_keys,
+                str(result)[:300],
+            )
         return {"data": result, "error": False}
     except Exception as err:
-        _LOGGER.warning("LLM/MCP tool %s failed: %s", tool_name, err)
+        _LOGGER.warning(
+            "System 2 tool '%s' raised an exception (arg_keys=%s): %s",
+            tool_name,
+            arg_keys,
+            err,
+        )
         return {"error": str(err)}
 
 
@@ -241,16 +330,30 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             else DEFAULT_NAME
         )
         self.default_sys1 = (
-            "You are a smart home router. The user is in the '{room}' speaking via '{device}'. "
-            "Pick the most appropriate action from the choices to fulfill the command. "
-            "If the user asks a general question, select 'CHAT'."
+            "You are a fast, deterministic smart home command router. "
+            "The user is in '{room}' speaking via '{device}'. "
+            "Choose the single best action from AVAILABLE CHOICES to fulfill the user's request. "
+            "If the user refers to a device without naming a room (for example, 'the light' or "
+            "'the fan'), prefer matching devices located in '{room}'. "
+            "Match natural phrasing and synonyms (such as 'lamp', 'lights', 'turn up', or "
+            "'switch off') to the closest available choice. "
+            "Select 'CHAT' ONLY for general questions, greetings, external-tool requests, or "
+            "requests that cannot be fulfilled by any available device, script, scene, weather, "
+            "sensor, climate, or media choice. "
+            "Never select 'CHAT' when an available choice can directly fulfill a smart home command."
         )
         self.default_sys2 = (
-            "You are a helpful smart home AI. The current time is {time}. "
+            "You are a helpful, concise smart home assistant. "
+            "The current time is {time}. "
             "The user is in '{room}' speaking via '{device}'. "
-            "If the user asked a question, answer it concisely. "
-            "If the user issued a device command, summarize the Action State into a natural, "
-            "single-sentence spoken reply."
+            "Follow the provided context strictly and keep replies natural and brief for voice output. "
+            "When Action State or Multi-Action Results are provided, summarize what actually "
+            "succeeded or failed in a single concise sentence. "
+            "When Weather Data, Sensor Data, Media Player Data, or Climate Data is provided, "
+            "answer using only those values. "
+            "When no Action State is provided (a CHAT turn), answer concisely or use any "
+            "available tools—never invent or claim that a smart home device was changed unless "
+            "a tool call or Action State confirms it succeeded."
         )
 
     @property
@@ -267,53 +370,147 @@ class DualModelConversationEntity(conversation.ConversationEntity):
         user_prompt: str,
         choices_list: list[str] | None,
         provider_label: str,
+        headers: dict[str, str] | None = None,
+        timeout_s: int = 45,
     ) -> str:
         """Call an OpenAI-compatible /v1/chat/completions endpoint."""
-        sys_prompt_final = sys_prompt
-        if choices_list:
-            sys_prompt_final += (
-                "\n\nAVAILABLE CHOICES:\n"
-                + "\n".join(choices_list)
-                + "\n\nReply ONLY with the exact text of one of the choices above."
+        use_structured = bool(
+            choices_list
+            and self.config_data.get(
+                CONF_SYS1_STRUCTURED_OUTPUT, DEFAULT_SYS1_STRUCTURED_OUTPUT
             )
+        )
 
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": sys_prompt_final},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.0,
-            "stream": False,
-        }
-        if choices_list:
-            # Stop right after the chosen line so small/decision models do not
-            # ramble or loop until the HTTP timeout fires.
-            payload["max_tokens"] = 128
-            payload["stop"] = ["\n", "</think>"]
-        async with session.post(
-            url, json=payload, timeout=aiohttp.ClientTimeout(total=45)
-        ) as resp:
-            if resp.status >= 400:
-                body = await resp.text()
-                raise RuntimeError(
-                    f"{provider_label} HTTP {resp.status}: {body[:500]}"
-                )
-            res = await resp.json()
-            if "error" in res:
-                raise RuntimeError(str(res["error"]))
-            choices = res.get("choices") or []
-            if not choices:
-                raise RuntimeError(f"{provider_label} returned no choices")
-            raw = str(choices[0]["message"]["content"]).strip()
+        async def _send(with_structured: bool) -> tuple[int, dict[str, Any] | str]:
+            sys_prompt_final = sys_prompt
             if choices_list:
-                # Use the first non-empty line in case the server ignores stop.
-                for line in raw.splitlines():
-                    cleaned = line.strip()
-                    if cleaned:
-                        return cleaned
-                return raw
-            return _strip_thinking(raw)
+                instruction = (
+                    'Reply ONLY with valid JSON matching {"choice": "<exact choice>"}.'
+                    if with_structured
+                    else "Reply ONLY with the exact text of one of the choices above."
+                )
+                sys_prompt_final += (
+                    "\n\nAVAILABLE CHOICES:\n"
+                    + "\n".join(choices_list)
+                    + f"\n\n{instruction}"
+                )
+
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": sys_prompt_final},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.0,
+                "stream": False,
+            }
+            if choices_list:
+                # Stop right after the chosen line in plain-text mode so small/decision
+                # models do not ramble or loop until the HTTP timeout fires.
+                payload["max_tokens"] = 128
+                if with_structured:
+                    payload["response_format"] = {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "system1_decision",
+                            "strict": True,
+                            "schema": _build_decision_json_schema(choices_list),
+                        },
+                    }
+                else:
+                    payload["stop"] = ["\n", "</think>"]
+
+            post_kwargs: dict[str, Any] = {
+                "json": payload,
+                "timeout": aiohttp.ClientTimeout(total=timeout_s),
+            }
+            if headers:
+                post_kwargs["headers"] = headers
+
+            async with session.post(url, **post_kwargs) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    return resp.status, body[:500]
+                return resp.status, await resp.json()
+
+        status, res_or_body = await _send(use_structured)
+        if (
+            use_structured
+            and status in (400, 422)
+        ):
+            _LOGGER.warning(
+                "System 1 (%s model '%s') rejected structured output (HTTP %s: %s); "
+                "falling back to plain-text choice prompt. Disable 'Prefer Structured Output' "
+                "in options to skip this retry.",
+                provider_label,
+                model,
+                status,
+                res_or_body,
+            )
+            use_structured = False
+            status, res_or_body = await _send(False)
+
+        if status >= 400:
+            raise RuntimeError(f"{provider_label} HTTP {status}: {res_or_body}")
+        res = res_or_body
+        if not isinstance(res, dict):
+            raise RuntimeError(f"{provider_label} returned an unexpected response")
+        if "error" in res:
+            raise RuntimeError(str(res["error"]))
+        choices = res.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"{provider_label} returned no choices")
+        first_choice = choices[0]
+        message = first_choice.get("message") or {}
+        finish_reason = first_choice.get("finish_reason")
+        reasoning_content = str(message.get("reasoning_content") or "").strip()
+        raw = str(message.get("content") or "").strip()
+        if not raw:
+            if reasoning_content or finish_reason == "length":
+                _LOGGER.warning(
+                    "%s model '%s' returned empty content (finish_reason=%s, "
+                    "reasoning_chars=%s); it may be a reasoning model that spent "
+                    "its token budget before outputting an answer.",
+                    provider_label,
+                    model,
+                    finish_reason,
+                    len(reasoning_content),
+                )
+            else:
+                _LOGGER.warning(
+                    "%s model '%s' returned empty content (finish_reason=%s).",
+                    provider_label,
+                    model,
+                    finish_reason,
+                )
+        if choices_list:
+            structured_choice = _extract_structured_choice(raw)
+            if structured_choice is not None:
+                return structured_choice
+            if use_structured and raw:
+                _LOGGER.warning(
+                    "System 1 (%s model '%s') did not return valid structured JSON "
+                    "choice (%r); falling back to plain-text first-line parsing.",
+                    provider_label,
+                    model,
+                    raw[:200],
+                )
+            # Use the first non-empty line in case the server ignores stop.
+            non_empty_lines = [
+                line.strip() for line in raw.splitlines() if line.strip()
+            ]
+            if len(non_empty_lines) > 1:
+                _LOGGER.warning(
+                    "System 1 (%s model '%s') returned multi-line output (%s lines); "
+                    "using first line %r. Consider enabling Structured Output or "
+                    "switching to a non-reasoning router model.",
+                    provider_label,
+                    model,
+                    len(non_empty_lines),
+                    non_empty_lines[0][:160],
+                )
+            return non_empty_lines[0] if non_empty_lines else raw
+        return _strip_thinking(raw)
 
     async def _run_tool_loop(
         self,
@@ -375,12 +572,40 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 return choices[0]["message"]
 
         used_tools = False
-        for _ in range(MAX_TOOL_ITERATIONS):
+        had_tool_error = False
+        tool_history: list[dict[str, Any]] = []
+        for iteration in range(1, MAX_TOOL_ITERATIONS + 1):
             msg = await _post_chat(include_tools=True)
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
-                reply = _strip_thinking(str(msg.get("content") or ""))
-                return reply or ("Done." if used_tools else "")
+                raw_content = str(msg.get("content") or "")
+                reply = _strip_thinking(raw_content)
+                if not reply:
+                    reasoning_chars = len(str(msg.get("reasoning_content") or "").strip())
+                    if had_tool_error or not used_tools:
+                        _LOGGER.error(
+                            "System 2 (%s model '%s') returned empty reply content "
+                            "after %s iteration(s) (used_tools=%s, had_tool_error=%s, "
+                            "reasoning_chars=%s, tool_history=%s).",
+                            provider,
+                            model,
+                            iteration,
+                            used_tools,
+                            had_tool_error,
+                            reasoning_chars,
+                            tool_history,
+                        )
+                        return ERROR_SPEECH
+                    _LOGGER.warning(
+                        "System 2 (%s model '%s') returned empty reply content after "
+                        "%s tool iteration(s) with successful tools (reasoning_chars=%s).",
+                        provider,
+                        model,
+                        iteration,
+                        reasoning_chars,
+                    )
+                    return "Done."
+                return reply
 
             used_tools = True
             assistant_msg: dict[str, Any] = {
@@ -396,12 +621,35 @@ class DualModelConversationEntity(conversation.ConversationEntity):
 
             for tc in tool_calls:
                 fn = tc.get("function") or {}
+                fn_name = str(fn.get("name") or "")
                 tc_id = str(tc.get("id") or ulid_now())
+                _LOGGER.debug(
+                    "System 2 (%s model '%s') invoking tool '%s' (iteration %s/%s).",
+                    provider,
+                    model,
+                    fn_name,
+                    iteration,
+                    MAX_TOOL_ITERATIONS,
+                )
                 res_payload = await _execute_llm_tool(
                     llm_api,
-                    str(fn.get("name") or ""),
+                    fn_name,
                     fn.get("arguments"),
                     tc_id,
+                )
+                entry_error = bool(res_payload.get("error")) or (
+                    isinstance(res_payload.get("data"), dict)
+                    and bool(res_payload["data"].get("error"))
+                )
+                if entry_error:
+                    had_tool_error = True
+                tool_history.append(
+                    {
+                        "tool": fn_name,
+                        "iteration": iteration,
+                        "error": entry_error,
+                        "summary": str(res_payload.get("error") or res_payload.get("data") or "")[:200],
+                    }
                 )
                 tool_msg: dict[str, Any] = {
                     "role": "tool",
@@ -411,8 +659,17 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     tool_msg["tool_call_id"] = tc_id
                 messages.append(tool_msg)
 
-        final_msg = await _post_chat(include_tools=False)
-        return _strip_thinking(str(final_msg.get("content") or "")) or "Done."
+        _LOGGER.error(
+            "System 2 (%s model '%s') exhausted MAX_TOOL_ITERATIONS (%s) without "
+            "producing a final reply (had_tool_error=%s, tool_history=%s). "
+            "Aborting instead of retrying without tools.",
+            provider,
+            model,
+            MAX_TOOL_ITERATIONS,
+            had_tool_error,
+            tool_history,
+        )
+        return ERROR_SPEECH
 
     async def _call_llm(
         self,
@@ -487,31 +744,77 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     llm_api,
                 )
 
-            full_prompt = f"{effective_sys_prompt}\n\n{user_prompt}"
-            if choices_list:
-                full_prompt += (
-                    "\n\nAVAILABLE CHOICES:\n"
-                    + "\n".join(choices_list)
-                    + "\n\nReply ONLY with the exact text of one of the choices above."
+            use_structured = bool(
+                choices_list
+                and self.config_data.get(
+                    CONF_SYS1_STRUCTURED_OUTPUT, DEFAULT_SYS1_STRUCTURED_OUTPUT
                 )
+            )
 
-            payload = {
-                "model": model,
-                "prompt": full_prompt,
-                "stream": False,
-                "options": {"temperature": 0.0},
-            }
-            async with session.post(
-                url, json=payload, timeout=aiohttp.ClientTimeout(total=20)
-            ) as resp:
-                if resp.status >= 400:
-                    body = await resp.text()
-                    raise RuntimeError(f"Ollama HTTP {resp.status}: {body[:200]}")
-                res = await resp.json()
-                if "error" in res:
-                    raise RuntimeError(str(res["error"]))
-                raw = str(res.get("response", "")).strip()
-                return raw if choices_list else _strip_thinking(raw)
+            async def _post_ollama(with_structured: bool) -> tuple[int, dict[str, Any] | str]:
+                full_prompt = f"{effective_sys_prompt}\n\n{user_prompt}"
+                if choices_list:
+                    instruction = (
+                        'Reply ONLY with valid JSON matching {"choice": "<exact choice>"}.'
+                        if with_structured
+                        else "Reply ONLY with the exact text of one of the choices above."
+                    )
+                    full_prompt += (
+                        "\n\nAVAILABLE CHOICES:\n"
+                        + "\n".join(choices_list)
+                        + f"\n\n{instruction}"
+                    )
+
+                payload: dict[str, Any] = {
+                    "model": model,
+                    "prompt": full_prompt,
+                    "stream": False,
+                    "options": {"temperature": 0.0},
+                }
+                if with_structured and choices_list:
+                    payload["format"] = _build_decision_json_schema(choices_list)
+
+                async with session.post(
+                    url, json=payload, timeout=aiohttp.ClientTimeout(total=20)
+                ) as resp:
+                    if resp.status >= 400:
+                        body = await resp.text()
+                        return resp.status, body[:200]
+                    return resp.status, await resp.json()
+
+            status, res_or_body = await _post_ollama(use_structured)
+            if use_structured and status in (400, 422):
+                _LOGGER.warning(
+                    "System 1 (Ollama model '%s') rejected structured output (HTTP %s: %s); "
+                    "falling back to plain-text choice prompt. Disable 'Prefer Structured Output' "
+                    "in options to skip this retry.",
+                    model,
+                    status,
+                    res_or_body,
+                )
+                use_structured = False
+                status, res_or_body = await _post_ollama(False)
+            if status >= 400:
+                raise RuntimeError(f"Ollama HTTP {status}: {res_or_body}")
+            res = res_or_body
+            if not isinstance(res, dict):
+                raise RuntimeError("Ollama returned an unexpected response")
+            if "error" in res:
+                raise RuntimeError(str(res["error"]))
+            raw = str(res.get("response", "")).strip()
+            if choices_list:
+                structured_choice = _extract_structured_choice(raw)
+                if structured_choice is not None:
+                    return structured_choice
+                if use_structured and raw:
+                    _LOGGER.warning(
+                        "System 1 (Ollama model '%s') did not return valid structured JSON "
+                        "choice (%r); falling back to raw text.",
+                        model,
+                        raw[:200],
+                    )
+                return raw
+            return _strip_thinking(raw)
 
         if provider == "LM Studio":
             raw_url = self.config_data.get(CONF_LM_STUDIO_URL) or self.config_data.get(
@@ -592,22 +895,17 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                         llm_api,
                     )
 
-                sys_prompt_final = effective_sys_prompt
-                if choices_list:
-                    sys_prompt_final += (
-                        "\n\nAVAILABLE CHOICES:\n"
-                        + "\n".join(choices_list)
-                        + "\n\nReply ONLY with the exact text of one of the choices above."
-                    )
-
-                payload = {
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": sys_prompt_final},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "temperature": 0.0,
-                }
+                return await self._call_openai_chat_completions(
+                    session,
+                    api_url,
+                    model,
+                    effective_sys_prompt,
+                    user_prompt,
+                    choices_list,
+                    provider_label="OpenRouter",
+                    headers=headers,
+                    timeout_s=15,
+                )
 
             async with session.post(
                 api_url,
@@ -889,7 +1187,15 @@ class DualModelConversationEntity(conversation.ConversationEntity):
     ) -> dict[str, Any]:
         """Parse System 1's selected choice into a service call dict."""
         cleaned = (decision or "").strip()
-        if not cleaned or cleaned.upper() == "CHAT":
+        if not cleaned:
+            _LOGGER.warning(
+                "System 1 returned an empty decision for command %r; defaulting to CHAT. "
+                "Check whether your System 1 model is emitting reasoning text or hitting "
+                "max_tokens before producing a choice.",
+                raw_text,
+            )
+            return {"domain": "chat", "service": "chat", "entity_id": "none"}
+        if cleaned.upper() == "CHAT":
             return {"domain": "chat", "service": "chat", "entity_id": "none"}
         if cleaned.upper() == "DONE":
             return {"domain": "done", "service": "done", "entity_id": "none"}
@@ -900,9 +1206,14 @@ class DualModelConversationEntity(conversation.ConversationEntity):
 
         if allowed_entries is not None and (action, entity_id) not in allowed_entries:
             _LOGGER.warning(
-                "Rejected System 1 decision not in offered choices: action=%s entity_id=%s",
+                "Rejected System 1 decision not in offered choices: action=%s "
+                "entity_id=%s raw_decision=%r command=%r (offered_choices=%s). "
+                "Consider enabling Structured Output or checking Assist exposure.",
                 action,
                 entity_id,
+                cleaned[:200],
+                raw_text,
+                len(allowed_entries),
             )
             return {
                 "domain": "not_found",
@@ -1755,14 +2066,43 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     turn_user_prompt,
                     choices_list=turn_choices,
                 )
-                _LOGGER.debug("System 1 turn %s decision: %s", turn_idx + 1, decision)
+                if (
+                    raw_choice := decision.strip()
+                ) and raw_choice.upper() not in ("CHAT", "DONE") and ")" in raw_choice:
+                    trailing = raw_choice.split(")", 1)[1].strip()
+                    if trailing and not trailing.startswith("{"):
+                        _LOGGER.warning(
+                            "System 1 (%s model '%s') included unexpected trailing text "
+                            "after choice on turn %s: %r. Only the leading action/entity "
+                            "was parsed; enable Structured Output to prevent rambling.",
+                            self.config_data.get("sys1_provider"),
+                            self.config_data.get("sys1_model"),
+                            turn_idx + 1,
+                            raw_choice[:200],
+                        )
+                _LOGGER.debug(
+                    "System 1 (%s/%s) turn %s decision for %r (choices=%s): %s",
+                    self.config_data.get("sys1_provider"),
+                    self.config_data.get("sys1_model"),
+                    turn_idx + 1,
+                    user_input.text,
+                    len(turn_choices),
+                    decision,
+                )
                 action_data = self._parse_decision(
                     decision, user_input.text, allowed_entries=allowed_entries
                 )
             except Exception as err:
-                _LOGGER.error("System 1 Error: %s", err)
+                _LOGGER.error(
+                    "System 1 Error (%s model '%s', turn %s, command=%r): %s",
+                    self.config_data.get("sys1_provider"),
+                    self.config_data.get("sys1_model"),
+                    turn_idx + 1,
+                    user_input.text,
+                    err,
+                )
                 if not turn_results:
-                    intent_response.async_set_speech("The decision model failed to respond.")
+                    intent_response.async_set_speech(ERROR_SPEECH)
                     return conversation.ConversationResult(
                         response=intent_response,
                         conversation_id=user_input.conversation_id,
@@ -1802,6 +2142,16 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             if domain == "chat":
                 if turn_idx == 0:
                     is_chat = True
+                    _LOGGER.info(
+                        "System 1 (%s/%s) routed command %r to CHAT "
+                        "(room=%r, device=%r, offered_choices=%s).",
+                        self.config_data.get("sys1_provider"),
+                        self.config_data.get("sys1_model"),
+                        user_input.text,
+                        room_context,
+                        device_context,
+                        len(turn_choices),
+                    )
                 break
 
             parts = decision.strip().split(" ", 2)
@@ -1823,7 +2173,18 @@ class DualModelConversationEntity(conversation.ConversationEntity):
 
             # Parameterized scripts already produce a direct System 2 reply when single-turn.
             if result.get("kind") == "script" and max_turns == 1:
-                intent_response.async_set_speech(result.get("direct_reply", "Done."))
+                direct_reply = (result.get("direct_reply") or "").strip()
+                if not direct_reply:
+                    if (result.get("action_state") or {}).get("status") == "error":
+                        _LOGGER.error(
+                            "Script turn failed without a reply for command %r: %s",
+                            user_input.text,
+                            result.get("action_state"),
+                        )
+                        direct_reply = ERROR_SPEECH
+                    else:
+                        direct_reply = "Done."
+                intent_response.async_set_speech(direct_reply)
                 return conversation.ConversationResult(
                     response=intent_response,
                     conversation_id=user_input.conversation_id,
@@ -1906,12 +2267,26 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     llm_api = await llm.async_get_api(
                         self.hass, llm_api_ids, llm_context
                     )
+                    _LOGGER.debug(
+                        "Loaded System 2 LLM/MCP APIs %s (%s tool(s)) for CHAT turn.",
+                        llm_api_ids,
+                        len(getattr(llm_api, "tools", None) or []),
+                    )
                 except HomeAssistantError as err:
                     _LOGGER.warning(
-                        "Failed to load configured LLM APIs %s: %s",
+                        "Failed to load configured System 2 LLM/MCP APIs %s: %s. "
+                        "Verify those integrations are enabled in Home Assistant.",
                         llm_api_ids,
                         err,
                     )
+
+        if is_chat or not turn_results:
+            chat_guard = (
+                NO_ACTION_CHAT_TOOLS_GUARD
+                if llm_api is not None and getattr(llm_api, "tools", None)
+                else NO_ACTION_NO_TOOLS_GUARD
+            )
+            sys2_prompt = f"{sys2_prompt}\n\n{chat_guard}"
 
         call_kwargs: dict[str, Any] = {"llm_api": llm_api} if llm_api is not None else {}
         try:
@@ -1924,8 +2299,20 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 **call_kwargs,
             )
         except Exception as err:
-            _LOGGER.error("System 2 Error: %s", err)
-            spoken_reply = "Action completed, but the reply generator failed."
+            _LOGGER.error(
+                "System 2 Error (%s model '%s', is_chat=%s, tools_loaded=%s, command=%r): %s",
+                self.config_data.get("sys2_provider"),
+                self.config_data.get("sys2_model"),
+                is_chat,
+                bool(llm_api is not None and getattr(llm_api, "tools", None)),
+                user_input.text,
+                err,
+            )
+            spoken_reply = (
+                ERROR_SPEECH
+                if (is_chat or not turn_results)
+                else "Action completed, but the reply generator failed."
+            )
 
         intent_response.async_set_speech(spoken_reply)
         return conversation.ConversationResult(

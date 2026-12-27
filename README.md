@@ -37,6 +37,7 @@ User Command ("Turn on Desk LED's in Peytons Room")
 
 ## Features
 
+- **Configurable Structured Output for System 1:** Optional JSON Schema `enum` constraint (**Prefer Structured Output for System 1**, enabled by default) for LM Studio, OpenAI-compatible endpoints, OpenRouter chat models, and native Ollama `/api/generate`—guaranteeing exact choice output with automatic fallback to plain-text routing if the server rejects it.
 - **Hybrid Provider Routing:** Mix and match **Ollama** (local), **LM Studio** (local OpenAI-compatible `/v1/chat/completions`), and **OpenRouter** (cloud) independently for System 1 and System 2.
 - **Native OpenRouter Decisions API Support:** Automatically routes decision models (`perplexity/pplx-decider*`, `liquid/d1.1`, `typesafe/*`, or any model containing `decider`/`decision`) to OpenRouter's `/api/alpha/decisions` endpoint using the structured `state` + `questions` schema.
 - **Security-First Default (`Assist-Exposed Entities Only`):** Enabled by default so System 1 can only see and control entities you explicitly expose under **Settings → Voice Assistants → Expose**.
@@ -109,16 +110,17 @@ System 1 only needs to select `TURN_ON <light.entity>`—it does **not** need se
    - Choose `Ollama`, `LM Studio`, or `OpenRouter` for **System 2 Provider (Responder)**.
 3. **Step 2 — Configure Models & Credentials:**
    - **System 1 Model:** e.g. `perplexity/pplx-decider-flash-v1.3:free` (OpenRouter) or `tev1-4b-decision` (Ollama).
-   - **System 1 Prompt:** Supports `{room}` (resolved from the triggering Assist device's Area).
+   - **System 1 Prompt:** Supports `{room}` and `{device}` (resolved from the triggering Assist device and its Area). The default prompt instructs the router to prefer devices in `{room}` when no room is specified, match natural phrasing/synonyms, and select `CHAT` only for non-device requests.
+   - **Prefer Structured Output for System 1:** Checked (`true`) by default. Sends a strict JSON Schema `enum` containing the exact allowed choices (using OpenAI `response_format` for LM Studio / OpenRouter chat models / OpenAI-compatible Ollama, or `format` for native Ollama `/api/generate`). If a server or model rejects structured output (HTTP `400`/`422`), the integration automatically logs a warning and falls back to the plain-text choice prompt. OpenRouter's native `/api/alpha/decisions` endpoint is already natively structured and unaffected. See [Structured Output for System 1 (Pros & Cons)](#structured-output-for-system-1-pros--cons) below.
    - **System 2 Model:** e.g. `anthropic/claude-3.5-sonnet`, `google/gemini-2.0-flash-001`, or a local Ollama model.
-   - **System 2 Prompt:** Supports `{time}` (current local time and date).
+   - **System 2 Prompt:** Supports `{time}`, `{room}`, and `{device}`. The default prompt instructs the assistant to summarize only verified `Action State` / data payloads and never claim a device changed on a `CHAT` turn without a confirmed tool result. On `CHAT` turns where System 1 executed no device action, the integration also automatically appends a runtime no-action safety guard (even when using a custom System 2 prompt) so smaller models do not hallucinate completed device actions.
    - **Assist-Exposed Entities Only:** Checked (`true`) by default for security.
    - **Device Control Granularity:** Choose `Full`, `Compact`, or `Minimal (State-aware single action)`.
    - **Multi-Action Routing Mode:** Choose `Single Action (1 System 1 turn)`, `Multi-Action (Up to Max Turns)`, or `Multi-Action (Loop until DONE)` (with a 10-turn safety cap).
    - **Max Actions Per Request:** Maximum System 1 turns (`1`–`10`, default `3`) when using `Up to Max Turns` mode.
    - **Using Music Assistant:** Enable to unlock `MEDIA_QUEUE` / `MEDIA_TRANSFER` (and queue/transfer actions in `MEDIA_CONTROL`).
    - **Music Assistant Players (optional):** Leave empty to auto-discover Music Assistant players, or manually select specific `media_player` entities.
-   - **Control Home Assistant / AI Tools (MCP):** Optional multi-select populated dynamically from your installed Home Assistant LLM / MCP integrations (none selected by default). Selected tools are available to System 2 during `CHAT` turns.
+   - **Control Home Assistant / AI Tools (MCP) — Used by System 2 only (not System 1):** Optional multi-select populated dynamically from your installed Home Assistant LLM / MCP integrations (none selected by default). Selected MCP servers and tools are provided **only** to **System 2** during `CHAT` turns—**System 1** never calls MCP tools.
    - **OpenRouter API Key** (shown if either provider is OpenRouter) / **Ollama Generate URL** (shown if either provider is Ollama) / **LM Studio URL** (shown if either provider is LM Studio; base URLs like `http://host:1234` or `http://host:1234/v1` are automatically normalized to `/v1/chat/completions`).
 4. **Assign to a Voice Assistant:**
    - Go to **Settings → Voice Assistants**, create or edit an assistant, and set **Conversation agent** to **System 1 & 2 Dual AI**.
@@ -177,6 +179,24 @@ Inspects each entity's current state and generates only the opposite action (`TU
 
 ---
 
+## Structured Output for System 1 (Pros & Cons)
+
+When **Prefer Structured Output for System 1** is enabled (default), the integration constrains System 1 to return valid JSON matching `{"choice": "<exact allowed choice>"}` using a strict JSON Schema `enum` of the current turn's `AVAILABLE CHOICES`. If the endpoint returns HTTP `400` or `422` rejecting the schema, it automatically logs a warning and retries once using the plain-text method (`stop: ["\n", "</think>"]`).
+
+### Pros
+- **Eliminates rambling and malformed output:** Models can only emit an exact choice string from the list—preventing single-line chatter or mid-sentence self-corrections that would otherwise be mis-parsed (e.g., `TOGGLE ... Wait, use TURN_OFF`).
+- **Higher routing reliability on smaller/decision models:** Grammar-constrained decoding forces the model to choose directly from valid options instead of drifting into prose or returning invalid entity IDs.
+- **Safer multi-turn and parameterized script choices:** Exact JSON values avoid truncation bugs on long script parameter templates or entity labels.
+- **Automatic graceful fallback:** Servers/models that do not support JSON Schema `enum` automatically fall back to the plain-text prompt without breaking Assist.
+
+### Cons
+- **Extra latency or grammar compilation overhead:** On local backends (especially MLX / llama.cpp / Ollama), compiling a strict `enum` grammar for 100–255 choices can add slight prompt/decode overhead on the first token compared to unconstrained text.
+- **Not supported by every provider or model:** Older OpenAI-compatible servers, some OpenRouter upstream routes, or certain fine-tunes reject `response_format: json_schema` (causing a wasted retry HTTP `400`/`422` until you uncheck the option).
+- **Can force a valid-looking wrong choice instead of `CHAT`:** If a model is uncertain, constrained decoding guarantees syntactic validity—not semantic accuracy—so a weak model may still pick a nearby action (such as `TOGGLE` instead of `TURN_ON`) rather than asking for clarification.
+- **OpenRouter Decisions API does not need it:** Models routed to `/api/alpha/decisions` already enforce `criteria` natively, so this toggle only applies to chat-completions and native Ollama endpoints.
+
+---
+
 ## Security: Assist-Exposed Entities Only
 
 By default, **Assist-Exposed Entities Only** is **enabled (`true`)**.
@@ -187,14 +207,22 @@ By default, **Assist-Exposed Entities Only** is **enabled (`true`)**.
 
 ## Troubleshooting
 
-- **"The decision model failed to respond."**
-  - Check **Settings → System → Logs** for `custom_components.system_1_2_dual_ai.conversation`.
-  - Verify your OpenRouter API key or Ollama URL in **Configure**.
-  - If using Ollama, ensure the endpoint ends with `/api/generate` (or `/v1/chat/completions` for OpenAI-compatible mode) and is reachable from the Home Assistant container.
-  - If using LM Studio, select **LM Studio** as the provider and use your server URL (e.g. `http://192.168.86.41:1234/v1/chat/completions`).
+- **"An error has occurred, please check Home Assistant Logs."**
+  - Returned whenever System 1 fails before any action runs, System 2 fails on a `CHAT` turn (when no action executed), or System 2's tool-calling loop exhausts its retry limit (`5` iterations) or returns an empty reply after a tool error—replacing the previous silent `"Done."` fallback.
+  - Check **Settings → System → Logs** for `custom_components.system_1_2_dual_ai.conversation` for the full provider, model, command, and tool history details.
+  - Common causes:
+    - **Ollama / LM Studio unreachable or HTTP error:** Verify the server URL is reachable from Home Assistant and the model name is loaded.
+    - **OpenRouter HTTP 404 / 429:** Switch to an active model (404) or avoid rate-limited `:free` models (429).
+    - **Tool loop exhausted:** A small System 2 model kept retrying invalid tool arguments (e.g., passing `name: "light"` instead of `domain: ["light"]` to `HassTurnOn`). Switch to a stronger tool-calling model or disable **AI Tools (MCP)** if you only want System 2 to answer questions and summarize System 1 actions.
 - **"Action completed, but the reply generator failed."**
-  - System 1 succeeded, but System 2 failed. Common causes:
-    - **HTTP 404:** The configured System 2 model was deprecated or removed on OpenRouter—switch to an active model in **Configure**.
-    - **HTTP 429:** A `:free` OpenRouter model hit an upstream shared rate limit—retry shortly or switch to a paid/BYOK or local Ollama model.
+  - System 1 executed a device action, but System 2 threw an error while summarizing the result. Check **Settings → System → Logs** for the System 2 HTTP/timeout error.
 - **Assistant says a device was turned on, but nothing happened:**
   - Ensure the target entity is not `unavailable` in Home Assistant and is exposed to Assist (when **Assist-Exposed Entities Only** is enabled).
+  - Check **Settings → System → Logs** for `custom_components.system_1_2_dual_ai.conversation` to see whether System 1 routed the command to `CHAT`, returned empty content (common when a reasoning model puts text in `reasoning_content` or hits `max_tokens`), emitted trailing rambling text after a choice, or had a System 2 tool call fail.
+- **Debugging edge cases with verbose logs:**
+  - Add the following to `configuration.yaml` (or set it via the `logger.set_level` action) to inspect routing decisions, offered choice counts, and System 2 tool calls:
+    ```yaml
+    logger:
+      logs:
+        custom_components.system_1_2_dual_ai.conversation: debug
+    ```
