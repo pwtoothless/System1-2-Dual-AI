@@ -158,6 +158,59 @@ def _strip_thinking(text: str) -> str:
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
 
 
+def _format_location_lines(room_context: str, device_context: str) -> str:
+    """Build Room/Device prompt lines, omitting placeholder unknown values."""
+    lines: list[str] = []
+    if room_context and room_context != "Unknown Area":
+        lines.append(f'Room: "{room_context}"')
+    if device_context and device_context != "Unknown Device":
+        lines.append(f'Device: "{device_context}"')
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
+def _format_system_prompt(
+    template: str,
+    room_context: str,
+    device_context: str,
+    current_time: str | None = None,
+) -> str:
+    """Format a system prompt without injecting 'Unknown Area'/'Unknown Device' literals."""
+    room_known = bool(room_context and room_context != "Unknown Area")
+    device_known = bool(device_context and device_context != "Unknown Device")
+
+    rendered = template.replace("{entities}", "")
+    if current_time is not None:
+        rendered = rendered.replace("{time}", current_time)
+
+    # Clean up the default location sentence so unknown placeholders do not confuse
+    # System 1 into thinking there are no matching devices in "Unknown Area".
+    location_re = re.compile(
+        r"The user is in (?:the )?'\{room\}' speaking via '\{device\}'\.\s*"
+    )
+    if not room_known and not device_known:
+        rendered = location_re.sub("", rendered)
+        rendered = rendered.replace(
+            "prefer matching devices located in '{room}'",
+            "prefer the closest matching device by name across all rooms",
+        )
+    elif not room_known:
+        rendered = location_re.sub(f"The user is speaking via '{device_context}'. ", rendered)
+        rendered = rendered.replace(
+            "prefer matching devices located in '{room}'",
+            "prefer the closest matching device by name across all rooms",
+        )
+    elif not device_known:
+        rendered = location_re.sub(f"The user is in '{room_context}'. ", rendered)
+
+    room_replacement = room_context if room_known else "any room"
+    device_replacement = device_context if device_known else "the current device"
+    return (
+        rendered.replace("{room}", room_replacement)
+        .replace("{device}", device_replacement)
+        .strip()
+    )
+
+
 def _build_decision_json_schema(choices_list: list[str]) -> dict[str, Any]:
     """Build a strict JSON Schema constraining System 1 to an exact choice enum."""
     return {
@@ -2005,18 +2058,13 @@ class DualModelConversationEntity(conversation.ConversationEntity):
         allowed_entries = self._extract_allowed_entries(choices_array)
 
         sys1_template = self.config_data.get("sys1_prompt", self.default_sys1)
-        sys1_prompt = (
-            sys1_template.replace("{room}", room_context)
-            .replace("{device}", device_context)
-            .replace("{entities}", "")
-        )
+        sys1_prompt = _format_system_prompt(sys1_template, room_context, device_context)
         current_time = datetime.datetime.now().strftime("%I:%M %p on %A, %B %d")
         sys2_template = self.config_data.get("sys2_prompt", self.default_sys2)
-        sys2_prompt = (
-            sys2_template.replace("{time}", current_time)
-            .replace("{room}", room_context)
-            .replace("{device}", device_context)
+        sys2_prompt = _format_system_prompt(
+            sys2_template, room_context, device_context, current_time=current_time
         )
+        location_prefix = _format_location_lines(room_context, device_context)
 
         multi_mode = self.config_data.get("multi_action_mode", DEFAULT_MULTI_ACTION_MODE)
         if multi_mode == "single":
@@ -2035,11 +2083,7 @@ class DualModelConversationEntity(conversation.ConversationEntity):
         for turn_idx in range(max_turns):
             if turn_idx == 0:
                 turn_choices = choices_array
-                turn_user_prompt = (
-                    f'Room: "{room_context}"\n'
-                    f'Device: "{device_context}"\n'
-                    f'Command: "{user_input.text}"'
-                )
+                turn_user_prompt = f'{location_prefix}Command: "{user_input.text}"'
             else:
                 turn_choices = ["DONE"] + [
                     c
@@ -2050,8 +2094,7 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 if len(turn_choices) <= 1:
                     break
                 turn_user_prompt = (
-                    f'Room: "{room_context}"\n'
-                    f'Device: "{device_context}"\n'
+                    f"{location_prefix}"
                     f'Command: "{user_input.text}"\n'
                     f"Completed Actions: {json.dumps(turn_results)}\n"
                     "Select the next remaining action, or DONE if all requested actions are complete."
@@ -2191,11 +2234,7 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 )
 
         if is_chat or not turn_results:
-            sys2_user = (
-                f'Room: "{room_context}"\n'
-                f'Device: "{device_context}"\n'
-                f'Question: "{user_input.text}"'
-            )
+            sys2_user = f'{location_prefix}Question: "{user_input.text}"'
         elif len(turn_results) == 1:
             single = turn_results[0]
             kind = single.get("kind")
@@ -2207,44 +2246,38 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 )
             if kind == "weather":
                 sys2_user = (
-                    f'Room: "{room_context}"\n'
-                    f'Device: "{device_context}"\n'
+                    f"{location_prefix}"
                     f'User Question: "{user_input.text}"\n'
                     f"Weather Data: {json.dumps(single['data'])}"
                 )
             elif kind == "sensor":
                 sys2_user = (
-                    f'Room: "{room_context}"\n'
-                    f'Device: "{device_context}"\n'
+                    f"{location_prefix}"
                     f'User Question: "{user_input.text}"\n'
                     f"Sensor Data: {json.dumps(single['data'])}"
                 )
             elif kind == "media_info":
                 sys2_user = (
-                    f'Room: "{room_context}"\n'
-                    f'Device: "{device_context}"\n'
+                    f"{location_prefix}"
                     f'User Question: "{user_input.text}"\n'
                     f"Media Player Data: {json.dumps(single['data'])}"
                 )
             elif kind == "climate_info":
                 sys2_user = (
-                    f'Room: "{room_context}"\n'
-                    f'Device: "{device_context}"\n'
+                    f"{location_prefix}"
                     f'User Question: "{user_input.text}"\n'
                     f"Climate Data: {json.dumps(single['data'])}"
                 )
             else:
                 sys2_user = (
-                    f'Room: "{room_context}"\n'
-                    f'Device: "{device_context}"\n'
+                    f"{location_prefix}"
                     f'User Command: "{user_input.text}"\n'
                     f"Action State: {json.dumps(single.get('action_state', {}))}\n"
                     f"Decision Array Output: {single.get('decision', '')}"
                 )
         else:
             sys2_user = (
-                f'Room: "{room_context}"\n'
-                f'Device: "{device_context}"\n'
+                f"{location_prefix}"
                 f'User Command: "{user_input.text}"\n'
                 f"Multi-Action Results: {json.dumps(turn_results)}"
             )
