@@ -16,15 +16,28 @@ from homeassistant.components.homeassistant.exposed_entities import async_should
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_API_KEY, CONF_URL
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
     area_registry as ar,
     device_registry as dr,
     entity_registry as er,
     intent,
+    llm,
     service as service_helper,
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util.ulid import ulid_now
+
+try:
+    from homeassistant.const import CONF_LLM_HASS_API
+except ImportError:  # pragma: no cover - fallback for older HA or stubs
+    CONF_LLM_HASS_API = "llm_hass_api"
+
+try:
+    import probatio
+except ImportError:  # pragma: no cover - fallback for lightweight unit test stubs
+    probatio = None
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,7 +51,10 @@ VALID_DOMAINS = {
     "script",
     "scene",
     "weather",
+    "sensor",
 }
+
+SENSOR_DEVICE_CLASSES = {"temperature", "humidity"}
 
 ACTION_SERVICE_MAP = {
     "TURN_ON": "turn_on",
@@ -47,10 +63,33 @@ ACTION_SERVICE_MAP = {
     "OPEN": "open_cover",
     "CLOSE": "close_cover",
     "EXECUTE": "turn_on",
+    "MEDIA_PLAY": "media_play",
+    "MEDIA_PAUSE": "media_pause",
+    "MEDIA_NEXT": "media_next_track",
+    "MEDIA_PREVIOUS": "media_previous_track",
 }
 
 MAX_DECISION_CHOICES = 255
 CONF_LM_STUDIO_URL = "lm_studio_url"
+MAX_TOOL_ITERATIONS = 5
+DEFAULT_MULTI_ACTION_MODE = "max_turns"
+DEFAULT_MAX_ACTION_TURNS = 3
+MAX_UNTIL_DONE_SAFETY_TURNS = 10
+
+CLIMATE_HVAC_SYNONYMS: dict[str, str] = {
+    "heat/cool": "heat_cool",
+    "heat and cool": "heat_cool",
+    "air conditioning": "cool",
+    "heating": "heat",
+    "cooling": "cool",
+    "fan only": "fan_only",
+    "heat": "heat",
+    "cool": "cool",
+    "auto": "auto",
+    "dry": "dry",
+    "off": "off",
+    "ac": "cool",
+}
 
 COLOR_TEMP_PRESETS_KELVIN: dict[str, int] = {
     "warm white": 2700,
@@ -95,6 +134,72 @@ def _normalize_text(text: str) -> str:
         .replace("\u201d", '"')
         .strip()
     )
+
+
+def _strip_thinking(text: str) -> str:
+    """Remove <think>...</think> reasoning blocks from spoken replies."""
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+
+def _format_llm_tool(
+    tool: llm.Tool, custom_serializer: Any = None
+) -> dict[str, Any]:
+    """Convert a Home Assistant llm.Tool into an OpenAI function tool schema."""
+    unsupported_keys = {"oneOf", "anyOf", "allOf"}
+    if probatio is not None:
+        schema = probatio.to_openapi(
+            tool.parameters,
+            custom_serializer=custom_serializer,
+            openapi_version="3.1.0",
+        )
+    elif isinstance(tool.parameters, dict):
+        schema = dict(tool.parameters)
+    else:
+        schema = {"type": "object", "properties": {}}
+    schema = {k: v for k, v in schema.items() if k not in unsupported_keys}
+    function_def: dict[str, Any] = {
+        "name": tool.name,
+        "parameters": schema,
+    }
+    if tool.description:
+        function_def["description"] = tool.description
+    return {"type": "function", "function": function_def}
+
+
+async def _execute_llm_tool(
+    llm_api: llm.APIInstance,
+    tool_name: str,
+    raw_args: Any,
+    tool_call_id: str,
+) -> dict[str, Any]:
+    """Execute a Home Assistant llm.Tool call safely and return a JSON-serializable dict."""
+    if isinstance(raw_args, dict):
+        tool_args = raw_args
+    elif isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+        except json.JSONDecodeError as err:
+            return {"error": f"Invalid JSON arguments for {tool_name}: {err}"}
+        if not isinstance(parsed, dict):
+            return {"error": f"Tool arguments for {tool_name} must be a JSON object."}
+        tool_args = parsed
+    else:
+        tool_args = {}
+
+    try:
+        result = await llm_api.async_call_tool(
+            llm.ToolInput(
+                tool_name=tool_name,
+                tool_args=tool_args,
+                id=tool_call_id,
+            )
+        )
+        if hasattr(result, "data"):
+            return {"data": result.data, "error": getattr(result, "error", False)}
+        return {"data": result, "error": False}
+    except Exception as err:
+        _LOGGER.warning("LLM/MCP tool %s failed: %s", tool_name, err)
+        return {"error": str(err)}
 
 
 async def async_setup_entry(
@@ -184,7 +289,107 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             choices = res.get("choices") or []
             if not choices:
                 raise RuntimeError(f"{provider_label} returned no choices")
-            return str(choices[0]["message"]["content"]).strip()
+            raw = str(choices[0]["message"]["content"]).strip()
+            return raw if choices_list else _strip_thinking(raw)
+
+    async def _run_tool_loop(
+        self,
+        session: aiohttp.ClientSession,
+        provider: str,
+        endpoint_url: str,
+        headers: dict[str, str] | None,
+        model: str,
+        sys_prompt: str,
+        user_prompt: str,
+        formatted_tools: list[dict[str, Any]],
+        llm_api: llm.APIInstance,
+    ) -> str:
+        """Run a multi-turn tool-calling chat loop against OpenRouter, Ollama, or LM Studio."""
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        def _build_payload(include_tools: bool) -> dict[str, Any]:
+            if provider == "Ollama":
+                body: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "stream": False,
+                    "options": {"temperature": 0.1},
+                }
+                if include_tools:
+                    body["tools"] = formatted_tools
+                return body
+            body = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.1,
+            }
+            if include_tools:
+                body["tools"] = formatted_tools
+                body["tool_choice"] = "auto"
+            return body
+
+        async def _post_chat(include_tools: bool) -> dict[str, Any]:
+            async with session.post(
+                endpoint_url,
+                headers=headers,
+                json=_build_payload(include_tools),
+                timeout=aiohttp.ClientTimeout(total=45),
+            ) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    raise RuntimeError(f"{provider} HTTP {resp.status}: {body[:500]}")
+                res = await resp.json()
+                if "error" in res:
+                    raise RuntimeError(str(res["error"]))
+                if provider == "Ollama":
+                    return res.get("message") or {}
+                choices = res.get("choices") or []
+                if not choices:
+                    raise RuntimeError(f"{provider} returned no choices")
+                return choices[0]["message"]
+
+        used_tools = False
+        for _ in range(MAX_TOOL_ITERATIONS):
+            msg = await _post_chat(include_tools=True)
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                reply = _strip_thinking(str(msg.get("content") or ""))
+                return reply or ("Done." if used_tools else "")
+
+            used_tools = True
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": (
+                    msg.get("content")
+                    if provider != "Ollama"
+                    else (msg.get("content") or "")
+                ),
+                "tool_calls": tool_calls,
+            }
+            messages.append(assistant_msg)
+
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                tc_id = str(tc.get("id") or ulid_now())
+                res_payload = await _execute_llm_tool(
+                    llm_api,
+                    str(fn.get("name") or ""),
+                    fn.get("arguments"),
+                    tc_id,
+                )
+                tool_msg: dict[str, Any] = {
+                    "role": "tool",
+                    "content": json.dumps(res_payload, default=str),
+                }
+                if provider != "Ollama":
+                    tool_msg["tool_call_id"] = tc_id
+                messages.append(tool_msg)
+
+        final_msg = await _post_chat(include_tools=False)
+        return _strip_thinking(str(final_msg.get("content") or "")) or "Done."
 
     async def _call_llm(
         self,
@@ -194,10 +399,21 @@ class DualModelConversationEntity(conversation.ConversationEntity):
         sys_prompt: str,
         user_prompt: str,
         choices_list: list[str] | None = None,
+        llm_api: llm.APIInstance | None = None,
     ) -> str:
         """Call the configured LLM provider and return the text response."""
         if not provider or not model:
             raise ValueError("LLM provider and model must be configured")
+
+        formatted_tools: list[dict[str, Any]] = []
+        effective_sys_prompt = sys_prompt
+        if llm_api is not None and llm_api.tools and not choices_list:
+            if llm_api.api_prompt:
+                effective_sys_prompt = f"{sys_prompt}\n\n{llm_api.api_prompt}"
+            formatted_tools = [
+                _format_llm_tool(tool, llm_api.custom_serializer)
+                for tool in llm_api.tools
+            ]
 
         if provider == "Ollama":
             url = self.config_data.get(CONF_URL)
@@ -207,17 +423,48 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             # Support users who pointed the Ollama URL at an OpenAI-compatible
             # /v1/chat/completions endpoint (such as LM Studio or Ollama's /v1).
             if urlparse(url.strip()).path.rstrip("/").endswith("/chat/completions"):
+                if formatted_tools and llm_api is not None:
+                    return await self._run_tool_loop(
+                        session,
+                        "LM Studio",
+                        url.strip(),
+                        None,
+                        model,
+                        effective_sys_prompt,
+                        user_prompt,
+                        formatted_tools,
+                        llm_api,
+                    )
                 return await self._call_openai_chat_completions(
                     session,
                     url.strip(),
                     model,
-                    sys_prompt,
+                    effective_sys_prompt,
                     user_prompt,
                     choices_list,
                     provider_label="Ollama",
                 )
 
-            full_prompt = f"{sys_prompt}\n\n{user_prompt}"
+            if formatted_tools and llm_api is not None:
+                stripped_url = url.rstrip("/")
+                chat_url = (
+                    stripped_url[: -len("/api/generate")] + "/api/chat"
+                    if stripped_url.endswith("/api/generate")
+                    else url
+                )
+                return await self._run_tool_loop(
+                    session,
+                    "Ollama",
+                    chat_url,
+                    None,
+                    model,
+                    effective_sys_prompt,
+                    user_prompt,
+                    formatted_tools,
+                    llm_api,
+                )
+
+            full_prompt = f"{effective_sys_prompt}\n\n{user_prompt}"
             if choices_list:
                 full_prompt += (
                     "\n\nAVAILABLE CHOICES:\n"
@@ -240,7 +487,8 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 res = await resp.json()
                 if "error" in res:
                     raise RuntimeError(str(res["error"]))
-                return str(res.get("response", "")).strip()
+                raw = str(res.get("response", "")).strip()
+                return raw if choices_list else _strip_thinking(raw)
 
         if provider == "LM Studio":
             raw_url = self.config_data.get(CONF_LM_STUDIO_URL) or self.config_data.get(
@@ -249,11 +497,24 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             if not raw_url:
                 raise ValueError("LM Studio URL is not configured")
 
+            normalized_url = _normalize_lm_studio_url(raw_url)
+            if formatted_tools and llm_api is not None:
+                return await self._run_tool_loop(
+                    session,
+                    "LM Studio",
+                    normalized_url,
+                    None,
+                    model,
+                    effective_sys_prompt,
+                    user_prompt,
+                    formatted_tools,
+                    llm_api,
+                )
             return await self._call_openai_chat_completions(
                 session,
-                _normalize_lm_studio_url(raw_url),
+                normalized_url,
                 model,
-                sys_prompt,
+                effective_sys_prompt,
                 user_prompt,
                 choices_list,
                 provider_label="LM Studio",
@@ -288,14 +549,27 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     "questions": {
                         "action": {
                             "type": "choice",
-                            "instructions": sys_prompt,
+                            "instructions": effective_sys_prompt,
                             "criteria": criteria,
                         }
                     },
                 }
             else:
                 api_url = "https://openrouter.ai/api/v1/chat/completions"
-                sys_prompt_final = sys_prompt
+                if formatted_tools and llm_api is not None:
+                    return await self._run_tool_loop(
+                        session,
+                        "OpenRouter",
+                        api_url,
+                        headers,
+                        model,
+                        effective_sys_prompt,
+                        user_prompt,
+                        formatted_tools,
+                        llm_api,
+                    )
+
+                sys_prompt_final = effective_sys_prompt
                 if choices_list:
                     sys_prompt_final += (
                         "\n\nAVAILABLE CHOICES:\n"
@@ -338,7 +612,8 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 choices = res.get("choices") or []
                 if not choices:
                     raise RuntimeError("OpenRouter returned no choices")
-                return str(choices[0]["message"]["content"]).strip()
+                raw = str(choices[0]["message"]["content"]).strip()
+                return raw if choices_list else _strip_thinking(raw)
 
         raise ValueError(f"Unsupported provider: {provider}")
 
@@ -425,6 +700,26 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 return _normalize_text(area.name)
         return None
 
+    def _is_music_assistant_player(
+        self, entity_id: str, state: Any, ent_reg: er.EntityRegistry
+    ) -> bool:
+        """Return True if Music Assistant is enabled and this entity is an MA player."""
+        if not self.config_data.get("use_music_assistant", False):
+            return False
+        manual_players = self.config_data.get("music_assistant_players") or []
+        if isinstance(manual_players, str):
+            manual_players = [manual_players]
+        if manual_players:
+            return entity_id in manual_players
+
+        ent_entry = ent_reg.async_get(entity_id)
+        if ent_entry and getattr(ent_entry, "platform", None) == "music_assistant":
+            return True
+        attrs = getattr(state, "attributes", {}) or {}
+        if attrs.get("mass_player_type") is not None:
+            return True
+        return "music_assistant" in str(attrs.get("attribution", "")).lower()
+
     def _build_choices_array(
         self,
         room_context: str,
@@ -453,6 +748,10 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 continue
             if state.state in ("unavailable", "unknown"):
                 continue
+            if state.domain == "sensor":
+                dev_class = (state.attributes or {}).get("device_class")
+                if dev_class not in SENSOR_DEVICE_CLASSES:
+                    continue
 
             eid = state.entity_id
             try:
@@ -491,6 +790,40 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 scored_choices.append((score, f"EXECUTE {eid} ({label})"))
             elif state.domain == "weather":
                 scored_choices.append((score, f"GET_WEATHER {eid} ({label})"))
+            elif state.domain == "sensor":
+                scored_choices.append((score, f"GET_SENSOR {eid} ({label})"))
+            elif state.domain == "media_player":
+                scored_choices.append((score, f"GET_MEDIA_INFO {eid} ({label})"))
+                is_ma = self._is_music_assistant_player(eid, state, ent_reg)
+                if granularity == "full":
+                    for act in (
+                        "TURN_ON",
+                        "TURN_OFF",
+                        "MEDIA_PLAY",
+                        "MEDIA_PAUSE",
+                        "MEDIA_NEXT",
+                        "MEDIA_PREVIOUS",
+                    ):
+                        scored_choices.append((score, f"{act} {eid} ({label})"))
+                    if is_ma:
+                        scored_choices.append((score, f"MEDIA_QUEUE {eid} ({label})"))
+                        scored_choices.append((score, f"MEDIA_TRANSFER {eid} ({label})"))
+                elif granularity == "compact":
+                    scored_choices.append((score, f"TURN_ON {eid} ({label})"))
+                    scored_choices.append((score, f"TURN_OFF {eid} ({label})"))
+                    scored_choices.append((score, f"MEDIA_CONTROL {eid} ({label})"))
+                else:
+                    action = "TURN_OFF" if state.state == "on" else "TURN_ON"
+                    scored_choices.append((score, f"{action} {eid} ({label})"))
+                    scored_choices.append((score, f"MEDIA_CONTROL {eid} ({label})"))
+            elif state.domain == "climate":
+                scored_choices.append((score, f"SET_CLIMATE {eid} ({label})"))
+                scored_choices.append((score, f"GET_CLIMATE {eid} ({label})"))
+                if granularity == "full":
+                    scored_choices.append((score, f"TURN_ON {eid} ({label})"))
+                    scored_choices.append((score, f"TURN_OFF {eid} ({label})"))
+                elif granularity == "compact":
+                    scored_choices.append((score, f"TURN_OFF {eid} ({label})"))
             elif state.domain == "cover":
                 if granularity == "state_aware":
                     action = "CLOSE" if state.state == "open" else "OPEN"
@@ -518,7 +851,7 @@ class DualModelConversationEntity(conversation.ConversationEntity):
         allowed: set[tuple[str, str]] = set()
         for choice in choices_array:
             cleaned = (choice or "").strip()
-            if not cleaned or cleaned.upper() == "CHAT":
+            if not cleaned or cleaned.upper() in ("CHAT", "DONE"):
                 continue
             parts = cleaned.split(" ", 2)
             if len(parts) >= 2:
@@ -535,6 +868,8 @@ class DualModelConversationEntity(conversation.ConversationEntity):
         cleaned = (decision or "").strip()
         if not cleaned or cleaned.upper() == "CHAT":
             return {"domain": "chat", "service": "chat", "entity_id": "none"}
+        if cleaned.upper() == "DONE":
+            return {"domain": "done", "service": "done", "entity_id": "none"}
 
         parts = cleaned.split(" ")
         action = parts[0].upper()
@@ -559,6 +894,41 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             return {
                 "domain": "weather",
                 "service": "get_weather",
+                "entity_id": entity_id,
+            }
+
+        if action == "GET_SENSOR" or domain == "sensor":
+            return {
+                "domain": "sensor",
+                "service": "get_sensor",
+                "entity_id": entity_id,
+            }
+
+        if action == "GET_MEDIA_INFO":
+            return {
+                "domain": "media_player",
+                "service": "get_media_info",
+                "entity_id": entity_id,
+            }
+
+        if action in ("MEDIA_QUEUE", "MEDIA_TRANSFER", "MEDIA_CONTROL"):
+            return {
+                "domain": "media_player",
+                "service": action.lower(),
+                "entity_id": entity_id,
+            }
+
+        if action == "GET_CLIMATE":
+            return {
+                "domain": "climate",
+                "service": "get_climate",
+                "entity_id": entity_id,
+            }
+
+        if action == "SET_CLIMATE":
+            return {
+                "domain": "climate",
+                "service": "set_climate",
                 "entity_id": entity_id,
             }
 
@@ -620,6 +990,52 @@ class DualModelConversationEntity(conversation.ConversationEntity):
 
         return attrs
 
+    def _scope_text_for_entity(
+        self, user_text: str, entity_id: str, target_state: Any
+    ) -> str:
+        """Scope a compound command to the clause(s) targeting a specific entity."""
+        normalized = _normalize_text(user_text)
+        clauses = [
+            c.strip()
+            for c in re.split(
+                r"\s*(?:,|;|\band\b|\bthen\b|\balso\b)\s*",
+                normalized,
+                flags=re.IGNORECASE,
+            )
+            if c.strip()
+        ]
+        if len(clauses) <= 1:
+            return user_text
+
+        ent_reg = er.async_get(self.hass)
+        dev_reg = dr.async_get(self.hass)
+        area_reg = ar.async_get(self.hass)
+        area_name = self._get_entity_area_name(entity_id, ent_reg, dev_reg, area_reg)
+        friendly = getattr(target_state, "name", "") or ""
+        raw_label = f"{friendly} {area_name or ''} {entity_id.split('.', 1)[-1].replace('_', ' ')}"
+        entity_tokens = {
+            tok
+            for tok in re.findall(r"[a-z0-9]+", _normalize_text(raw_label).lower())
+            if len(tok) >= 2
+        }
+        if not entity_tokens:
+            return user_text
+
+        scores = [
+            sum(1 for tok in entity_tokens if re.search(rf"\b{re.escape(tok)}\b", c.lower()))
+            for c in clauses
+        ]
+        max_score = max(scores)
+        if max_score == 0:
+            return user_text
+
+        selected = [
+            c
+            for c, s in zip(clauses, scores)
+            if s == max_score or (s == 0 and re.search(r"\b(?:it|that)\b", c.lower()))
+        ]
+        return " ".join(selected) if selected else user_text
+
     async def _fetch_weather_context(self, entity_id: str) -> dict[str, Any]:
         """Collect current weather state and daily/hourly forecasts for an entity."""
         state = self.hass.states.get(entity_id)
@@ -677,100 +1093,383 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             "forecasts": forecasts,
         }
 
-    async def async_process(
-        self, user_input: conversation.ConversationInput
-    ) -> conversation.ConversationResult:
-        """Process a user conversation turn."""
-        session = async_get_clientsession(self.hass)
-        intent_response = intent.IntentResponse(language=user_input.language)
+    def _fetch_sensor_context(self, entity_id: str) -> dict[str, Any]:
+        """Collect current state and unit metadata for a temperature/humidity sensor."""
+        state = self.hass.states.get(entity_id)
+        if state is None:
+            return {"error": f"Sensor entity {entity_id} not found."}
+        attrs = state.attributes or {}
+        return {
+            "entity_id": entity_id,
+            "friendly_name": attrs.get("friendly_name", entity_id),
+            "device_class": attrs.get("device_class"),
+            "state": state.state,
+            "unit_of_measurement": attrs.get("unit_of_measurement"),
+        }
 
-        device_context, room_context = self._resolve_device_context(
-            user_input.device_id
+    def _fetch_media_info_context(self, entity_id: str) -> dict[str, Any]:
+        """Collect current playback state and now-playing metadata for a media player."""
+        state = self.hass.states.get(entity_id)
+        if state is None:
+            return {"error": f"Media player {entity_id} not found."}
+        attrs = state.attributes or {}
+        info: dict[str, Any] = {
+            "entity_id": entity_id,
+            "friendly_name": attrs.get("friendly_name", entity_id),
+            "state": state.state,
+        }
+        for key in (
+            "media_title",
+            "media_artist",
+            "media_album_name",
+            "media_channel",
+            "media_content_type",
+            "app_name",
+            "source",
+            "volume_level",
+            "is_volume_muted",
+            "shuffle",
+            "repeat",
+        ):
+            if key in attrs and attrs[key] is not None:
+                info[key] = attrs[key]
+        return info
+
+    def _fetch_climate_context(self, entity_id: str) -> dict[str, Any]:
+        """Collect current thermostat state, target temperatures, and supported modes."""
+        state = self.hass.states.get(entity_id)
+        if state is None:
+            return {"error": f"Climate entity {entity_id} not found."}
+        attrs = state.attributes or {}
+        info: dict[str, Any] = {
+            "entity_id": entity_id,
+            "friendly_name": attrs.get("friendly_name", entity_id),
+            "hvac_mode": state.state,
+        }
+        for key in (
+            "current_temperature",
+            "current_humidity",
+            "temperature",
+            "target_temp_high",
+            "target_temp_low",
+            "hvac_action",
+            "hvac_modes",
+            "preset_mode",
+            "preset_modes",
+            "fan_mode",
+            "fan_modes",
+            "min_temp",
+            "max_temp",
+        ):
+            if key in attrs and attrs[key] is not None:
+                info[key] = attrs[key]
+        return info
+
+    def _extract_climate_attributes(
+        self, raw_text: str, target_state: Any
+    ) -> dict[str, Any]:
+        """Extract temperature, HVAC mode, preset mode, and fan mode from user text."""
+        text_lower = _normalize_text(raw_text).lower()
+        attrs = target_state.attributes or {}
+        extracted: dict[str, Any] = {}
+
+        # HVAC mode matching against entity's supported hvac_modes
+        supported_hvac = [str(m).lower() for m in (attrs.get("hvac_modes") or [])]
+        for phrase, mode in CLIMATE_HVAC_SYNONYMS.items():
+            if re.search(rf"\b{re.escape(phrase)}\b", text_lower):
+                if not supported_hvac or mode in supported_hvac:
+                    extracted["hvac_mode"] = mode
+                    break
+
+        # Target temperature extraction (e.g., "72", "72 degrees", "21.5°C")
+        temp_match = re.search(
+            r"\b(-?\d+(?:\.\d+)?)\s*(?:°\s*[cf]|degrees?\b|deg\b)?", text_lower
         )
-        try:
-            all_descriptions = await service_helper.async_get_all_descriptions(
-                self.hass
+        if temp_match and (
+            re.search(r"(?:to|at|set|temp|temperature|degrees?|°|heat|cool)", text_lower)
+        ):
+            temp_val = float(temp_match.group(1))
+            min_temp = attrs.get("min_temp")
+            max_temp = attrs.get("max_temp")
+            if isinstance(min_temp, (int, float)) and temp_val < min_temp:
+                temp_val = float(min_temp)
+            if isinstance(max_temp, (int, float)) and temp_val > max_temp:
+                temp_val = float(max_temp)
+            extracted["temperature"] = (
+                int(temp_val) if temp_val.is_integer() else temp_val
             )
-            script_descriptions = all_descriptions.get("script", {})
+
+        # Preset mode matching
+        for preset in attrs.get("preset_modes") or []:
+            preset_str = str(preset)
+            if re.search(rf"\b{re.escape(preset_str.lower())}\b", text_lower):
+                extracted["preset_mode"] = preset_str
+                break
+
+        # Fan mode matching
+        for fan_mode in attrs.get("fan_modes") or []:
+            fan_str = str(fan_mode)
+            if re.search(rf"\bfan\s+{re.escape(fan_str.lower())}\b", text_lower):
+                extracted["fan_mode"] = fan_str
+                break
+
+        return extracted
+
+    async def _execute_climate_action(
+        self,
+        session: aiohttp.ClientSession,
+        entity_id: str,
+        target_state: Any,
+        user_text: str,
+        room_context: str,
+        device_context: str,
+        sys2_prompt: str,
+    ) -> dict[str, Any]:
+        """Execute thermostat temperature/mode changes validated against entity capabilities."""
+        climate_params = self._extract_climate_attributes(user_text, target_state)
+        if not climate_params:
+            attrs = target_state.attributes or {}
+            climate_sys2_prompt = (
+                f"{sys2_prompt}\n\n"
+                "Extract thermostat control parameters from the user's command. "
+                "Only use values supported by the entity's capabilities. "
+                'Reply ONLY with valid JSON: {"hvac_mode": str|null, "temperature": number|null, "preset_mode": str|null, "fan_mode": str|null}.'
+            )
+            climate_sys2_user = (
+                f'Room: "{room_context}"\n'
+                f'Device: "{device_context}"\n'
+                f'User Command: "{user_text}"\n'
+                f"Climate Entity: {entity_id}\n"
+                f"Capabilities: {json.dumps({'hvac_modes': attrs.get('hvac_modes'), 'min_temp': attrs.get('min_temp'), 'max_temp': attrs.get('max_temp'), 'preset_modes': attrs.get('preset_modes'), 'fan_modes': attrs.get('fan_modes')})}"
+            )
+            try:
+                raw = await self._call_llm(
+                    session,
+                    self.config_data.get("sys2_provider"),
+                    self.config_data.get("sys2_model"),
+                    climate_sys2_prompt,
+                    climate_sys2_user,
+                )
+                parsed = self._parse_json_object(raw)
+                for key in ("hvac_mode", "temperature", "preset_mode", "fan_mode"):
+                    if parsed.get(key) is not None:
+                        climate_params[key] = parsed[key]
+            except Exception as err:
+                _LOGGER.warning("System 2 climate extraction failed for %s: %s", entity_id, err)
+                return {"status": "error", "message": f"Could not determine climate settings: {err}"}
+
+        if not climate_params:
+            return {"status": "error", "message": "No thermostat temperature or mode specified."}
+
+        executed: list[str] = []
+        try:
+            if "hvac_mode" in climate_params:
+                await self.hass.services.async_call(
+                    "climate",
+                    "set_hvac_mode",
+                    {"entity_id": entity_id, "hvac_mode": climate_params["hvac_mode"]},
+                    blocking=True,
+                )
+                executed.append(f"set_hvac_mode={climate_params['hvac_mode']}")
+            if "temperature" in climate_params:
+                await self.hass.services.async_call(
+                    "climate",
+                    "set_temperature",
+                    {"entity_id": entity_id, "temperature": climate_params["temperature"]},
+                    blocking=True,
+                )
+                executed.append(f"set_temperature={climate_params['temperature']}")
+            if "preset_mode" in climate_params:
+                await self.hass.services.async_call(
+                    "climate",
+                    "set_preset_mode",
+                    {"entity_id": entity_id, "preset_mode": climate_params["preset_mode"]},
+                    blocking=True,
+                )
+                executed.append(f"set_preset_mode={climate_params['preset_mode']}")
+            if "fan_mode" in climate_params:
+                await self.hass.services.async_call(
+                    "climate",
+                    "set_fan_mode",
+                    {"entity_id": entity_id, "fan_mode": climate_params["fan_mode"]},
+                    blocking=True,
+                )
+                executed.append(f"set_fan_mode={climate_params['fan_mode']}")
         except Exception as err:
-            _LOGGER.debug("Failed to load service descriptions: %s", err)
-            script_descriptions = {}
+            _LOGGER.warning("Climate service call failed for %s: %s", entity_id, err)
+            return {"status": "error", "message": str(err)}
 
-        choices_array = self._build_choices_array(
-            room_context, user_input.text, script_descriptions
+        return {
+            "status": "success",
+            "action": f"set_climate {entity_id} ({', '.join(executed)})",
+            "details": climate_params,
+        }
+
+    async def _execute_media_action(
+        self,
+        session: aiohttp.ClientSession,
+        service_action: str,
+        entity_id: str,
+        user_text: str,
+        room_context: str,
+        device_context: str,
+        sys2_prompt: str,
+        allowed_entries: set[tuple[str, str]],
+        all_descriptions: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Resolve and execute media_control, media_queue, or media_transfer via System 2 JSON."""
+        use_ma = bool(self.config_data.get("use_music_assistant", False))
+        allowed_media_players = sorted(
+            {
+                eid
+                for _, eid in allowed_entries
+                if eid.startswith("media_player.") and eid != entity_id
+            }
         )
-        allowed_entries = self._extract_allowed_entries(choices_array)
-
-        sys1_template = self.config_data.get("sys1_prompt", self.default_sys1)
-        sys1_prompt = (
-            sys1_template.replace("{room}", room_context)
-            .replace("{device}", device_context)
-            .replace("{entities}", "")
+        media_sys2_prompt = (
+            f"{sys2_prompt}\n\n"
+            "Determine the exact media player action and parameters from the user's command. "
+            "Valid actions: play, pause, next, previous, add_to_queue, remove_from_queue, transfer. "
+            "Only use add_to_queue, remove_from_queue, or transfer when Music Assistant is enabled. "
+            "For transfer, target_entity_id MUST be one of the Allowed Transfer Targets. "
+            'Reply ONLY with valid JSON: {"action": str, "query": str|null, "target_entity_id": str|null}.'
+        )
+        media_sys2_user = (
+            f'Room: "{room_context}"\n'
+            f'Device: "{device_context}"\n'
+            f'User Command: "{user_text}"\n'
+            f"Source Media Player: {entity_id}\n"
+            f"Requested Mode: {service_action}\n"
+            f"Music Assistant Enabled: {use_ma}\n"
+            f"Allowed Transfer Targets: {json.dumps(allowed_media_players)}"
         )
 
         try:
-            decision = await self._call_llm(
+            raw = await self._call_llm(
                 session,
-                self.config_data.get("sys1_provider"),
-                self.config_data.get("sys1_model"),
-                sys1_prompt,
-                (
-                    f'Room: "{room_context}"\n'
-                    f'Device: "{device_context}"\n'
-                    f'Command: "{user_input.text}"'
-                ),
-                choices_list=choices_array,
+                self.config_data.get("sys2_provider"),
+                self.config_data.get("sys2_model"),
+                media_sys2_prompt,
+                media_sys2_user,
             )
-            _LOGGER.debug("System 1 decision: %s", decision)
-            action_data = self._parse_decision(
-                decision, user_input.text, allowed_entries=allowed_entries
-            )
+            parsed = self._parse_json_object(raw)
         except Exception as err:
-            _LOGGER.error("System 1 Error: %s", err)
-            intent_response.async_set_speech("The decision model failed to respond.")
-            return conversation.ConversationResult(
-                response=intent_response, conversation_id=user_input.conversation_id
-            )
+            _LOGGER.warning("System 2 media action error for %s: %s", entity_id, err)
+            return {"status": "error", "message": f"Could not resolve media action: {err}"}
 
+        sub_action = str(parsed.get("action") or "").strip().lower()
+        query = str(parsed.get("query") or "").strip()
+        target_eid = str(parsed.get("target_entity_id") or "").strip()
+
+        simple_map = {
+            "play": "media_play",
+            "pause": "media_pause",
+            "next": "media_next_track",
+            "previous": "media_previous_track",
+        }
+        try:
+            if sub_action in simple_map:
+                svc = simple_map[sub_action]
+                await self.hass.services.async_call(
+                    "media_player", svc, {"entity_id": entity_id}, blocking=True
+                )
+                return {"status": "success", "action": f"{svc} {entity_id}"}
+
+            if sub_action == "transfer":
+                if not use_ma:
+                    return {"status": "error", "message": "Music Assistant is not enabled."}
+                if target_eid not in allowed_media_players:
+                    return {
+                        "status": "error",
+                        "message": f"Transfer target {target_eid or 'none'} is not allowed or exposed.",
+                    }
+                ma_services = all_descriptions.get("music_assistant", {})
+                if "transfer_queue" in ma_services or not ma_services:
+                    await self.hass.services.async_call(
+                        "music_assistant",
+                        "transfer_queue",
+                        {"entity_id": target_eid, "source_player": entity_id},
+                        blocking=True,
+                    )
+                    return {
+                        "status": "success",
+                        "action": f"transfer_queue {entity_id} -> {target_eid}",
+                    }
+                return {"status": "error", "message": "music_assistant.transfer_queue service is unavailable."}
+
+            if sub_action == "add_to_queue":
+                if not query:
+                    return {"status": "error", "message": "No song or media query specified to add to queue."}
+                ma_services = all_descriptions.get("music_assistant", {})
+                if use_ma and "play_media" in ma_services:
+                    await self.hass.services.async_call(
+                        "music_assistant",
+                        "play_media",
+                        {"entity_id": entity_id, "media_id": query, "enqueue": "add"},
+                        blocking=True,
+                    )
+                else:
+                    await self.hass.services.async_call(
+                        "media_player",
+                        "play_media",
+                        {
+                            "entity_id": entity_id,
+                            "media_content_id": query,
+                            "media_content_type": "music",
+                            "enqueue": "add",
+                        },
+                        blocking=True,
+                    )
+                return {"status": "success", "action": f"add_to_queue '{query}' on {entity_id}"}
+
+            if sub_action == "remove_from_queue":
+                ma_services = all_descriptions.get("music_assistant", {})
+                if use_ma and "remove_queue_item" in ma_services and query:
+                    await self.hass.services.async_call(
+                        "music_assistant",
+                        "remove_queue_item",
+                        {"entity_id": entity_id, "media_id": query},
+                        blocking=True,
+                    )
+                    return {"status": "success", "action": f"remove_from_queue '{query}' on {entity_id}"}
+                await self.hass.services.async_call(
+                    "media_player",
+                    "clear_playlist",
+                    {"entity_id": entity_id},
+                    blocking=True,
+                )
+                return {"status": "success", "action": f"clear_playlist {entity_id}"}
+
+            return {"status": "error", "message": f"Unsupported media action: {sub_action}"}
+        except Exception as err:
+            _LOGGER.warning("Media action %s failed for %s: %s", sub_action, entity_id, err)
+            return {"status": "error", "message": str(err)}
+
+    async def _execute_single_decision(
+        self,
+        session: aiohttp.ClientSession,
+        action_data: dict[str, Any],
+        decision: str,
+        user_text: str,
+        room_context: str,
+        device_context: str,
+        sys2_prompt: str,
+        allowed_entries: set[tuple[str, str]],
+        all_descriptions: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Execute one validated System 1 decision and return a structured turn result."""
         domain = action_data.get("domain")
         service = action_data.get("service")
         entity_id = action_data.get("entity_id")
+        script_descriptions = all_descriptions.get("script", {})
 
-        if action_data.get("rejected") or domain == "not_found":
-            not_found_msg = (
-                f"Device {entity_id} was not found."
-                if entity_id and str(entity_id).lower() != "none"
-                else "I could not find that device."
-            )
-            intent_response.async_set_speech(not_found_msg)
-            return conversation.ConversationResult(
-                response=intent_response, conversation_id=user_input.conversation_id
-            )
-
-        current_time = datetime.datetime.now().strftime("%I:%M %p on %A, %B %d")
-        sys2_template = self.config_data.get("sys2_prompt", self.default_sys2)
-        sys2_prompt = (
-            sys2_template.replace("{time}", current_time)
-            .replace("{room}", room_context)
-            .replace("{device}", device_context)
-        )
-
-        # Parameterized script: System 2 fills parameters from the original prompt,
-        # then we execute the script with those variables.
+        # Parameterized script
         if domain == "script" and "script_template" in action_data:
             if ("EXECUTE", entity_id) not in allowed_entries:
-                intent_response.async_set_speech(f"Device {entity_id} was not found.")
-                return conversation.ConversationResult(
-                    response=intent_response, conversation_id=user_input.conversation_id
-                )
+                return {"kind": "error", "error": f"Device {entity_id} was not found."}
             target_state = self.hass.states.get(entity_id) if entity_id else None
             if target_state is None or target_state.state in ("unavailable", "unknown"):
-                intent_response.async_set_speech(
-                    f"Target script {entity_id} is unavailable."
-                )
-                return conversation.ConversationResult(
-                    response=intent_response, conversation_id=user_input.conversation_id
-                )
+                return {"kind": "error", "error": f"Target script {entity_id} is unavailable."}
 
             script_fields = self._get_script_fields(script_descriptions, entity_id)
             field_details: dict[str, dict[str, Any]] = {}
@@ -790,12 +1489,11 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             param_sys2_user = (
                 f'Room: "{room_context}"\n'
                 f'Device: "{device_context}"\n'
-                f'User Command: "{user_input.text}"\n'
+                f'User Command: "{user_text}"\n'
                 f"Script Entity: {entity_id}\n"
                 f"Parameter Template: {json.dumps(action_data['script_template'])}\n"
                 f"Field Details: {json.dumps(field_details)}"
             )
-
             try:
                 raw_sys2 = await self._call_llm(
                     session,
@@ -811,12 +1509,10 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 spoken_reply = str(parsed.get("reply") or "").strip()
             except Exception as err:
                 _LOGGER.error("System 2 script parameter error: %s", err)
-                intent_response.async_set_speech(
-                    "I could not determine the parameters for that script."
-                )
-                return conversation.ConversationResult(
-                    response=intent_response, conversation_id=user_input.conversation_id
-                )
+                return {
+                    "kind": "error",
+                    "error": "I could not determine the parameters for that script.",
+                }
 
             variables: dict[str, Any] = {}
             for key, val in raw_params.items():
@@ -831,111 +1527,370 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     {"entity_id": entity_id, "variables": variables},
                     blocking=True,
                 )
-                if not spoken_reply:
-                    spoken_reply = "Done."
+                return {
+                    "kind": "script",
+                    "action_state": {"status": "success", "action": f"script.turn_on {entity_id}"},
+                    "direct_reply": spoken_reply or "Done.",
+                }
             except Exception as err:
-                _LOGGER.warning(
-                    "Parameterized script call failed for %s: %s", entity_id, err
-                )
-                spoken_reply = f"Sorry, I couldn't run that script: {err}"
+                _LOGGER.warning("Parameterized script call failed for %s: %s", entity_id, err)
+                return {
+                    "kind": "script",
+                    "action_state": {"status": "error", "message": str(err)},
+                    "direct_reply": f"Sorry, I couldn't run that script: {err}",
+                }
 
-            intent_response.async_set_speech(spoken_reply)
-            return conversation.ConversationResult(
-                response=intent_response, conversation_id=user_input.conversation_id
-            )
-
-        # Weather query: fetch current state + daily/hourly forecasts and pass to System 2.
+        # Read-only queries (weather, sensor, media_info, climate_info)
         if domain == "weather":
             target_state = self.hass.states.get(entity_id) if entity_id else None
             if target_state is None or target_state.state in ("unavailable", "unknown"):
-                sys2_user = (
-                    f'Room: "{room_context}"\n'
-                    f'Device: "{device_context}"\n'
-                    f'User Question: "{user_input.text}"\n'
-                    f"Weather Data: {json.dumps({'error': f'Weather entity {entity_id} is unavailable.'})}"
-                )
+                data = {"error": f"Weather entity {entity_id} is unavailable."}
             else:
-                weather_ctx = await self._fetch_weather_context(entity_id)
-                sys2_user = (
-                    f'Room: "{room_context}"\n'
-                    f'Device: "{device_context}"\n'
-                    f'User Question: "{user_input.text}"\n'
-                    f"Weather Data: {json.dumps(weather_ctx)}"
-                )
-        else:
-            service_data: dict[str, Any] = {}
-            if entity_id and str(entity_id).lower() != "none":
-                service_data["entity_id"] = entity_id
+                data = await self._fetch_weather_context(entity_id)
+            return {"kind": "weather", "data": data, "decision": decision}
 
-            for key, value in action_data.items():
-                if key not in ("domain", "service", "entity_id", "script_template"):
-                    service_data[key] = value
+        if domain == "sensor":
+            target_state = self.hass.states.get(entity_id) if entity_id else None
+            if target_state is None or target_state.state in ("unavailable", "unknown"):
+                data = {"error": f"Sensor entity {entity_id} is unavailable."}
+            else:
+                data = self._fetch_sensor_context(entity_id)
+            return {"kind": "sensor", "data": data, "decision": decision}
 
-            action_state: dict[str, Any] = {
-                "status": "skipped",
-                "message": "User asked a general question.",
+        if domain == "media_player" and service == "get_media_info":
+            target_state = self.hass.states.get(entity_id) if entity_id else None
+            if target_state is None or target_state.state in ("unavailable", "unknown"):
+                data = {"error": f"Media player {entity_id} is unavailable."}
+            else:
+                data = self._fetch_media_info_context(entity_id)
+            return {"kind": "media_info", "data": data, "decision": decision}
+
+        if domain == "climate" and service == "get_climate":
+            target_state = self.hass.states.get(entity_id) if entity_id else None
+            if target_state is None or target_state.state in ("unavailable", "unknown"):
+                data = {"error": f"Climate entity {entity_id} is unavailable."}
+            else:
+                data = self._fetch_climate_context(entity_id)
+            return {"kind": "climate_info", "data": data, "decision": decision}
+
+        # Standard & advanced device actions
+        target_state = self.hass.states.get(entity_id) if entity_id else None
+        if target_state is None or target_state.state in ("unavailable", "unknown"):
+            _LOGGER.warning("Skipping service call; %s is unavailable", entity_id)
+            return {
+                "kind": "action",
+                "action_state": {
+                    "status": "error",
+                    "message": f"Target entity {entity_id} is unavailable.",
+                },
+                "decision": decision,
             }
 
-            if domain != "chat" and domain and service:
-                target_state = self.hass.states.get(entity_id) if entity_id else None
-                if target_state is None or target_state.state in (
-                    "unavailable",
-                    "unknown",
-                ):
-                    action_state = {
-                        "status": "error",
-                        "message": f"Target entity {entity_id} is unavailable.",
-                    }
-                    _LOGGER.warning(
-                        "Skipping service call; %s is unavailable", entity_id
+        if domain == "climate" and service == "set_climate":
+            scoped_text = self._scope_text_for_entity(user_text, entity_id, target_state)
+            action_state = await self._execute_climate_action(
+                session,
+                entity_id,
+                target_state,
+                scoped_text,
+                room_context,
+                device_context,
+                sys2_prompt,
+            )
+            return {"kind": "action", "action_state": action_state, "decision": decision}
+
+        if domain == "media_player" and service in (
+            "media_control",
+            "media_queue",
+            "media_transfer",
+        ):
+            action_state = await self._execute_media_action(
+                session,
+                service,
+                entity_id,
+                user_text,
+                room_context,
+                device_context,
+                sys2_prompt,
+                allowed_entries,
+                all_descriptions,
+            )
+            return {"kind": "action", "action_state": action_state, "decision": decision}
+
+        service_data: dict[str, Any] = {}
+        if entity_id and str(entity_id).lower() != "none":
+            service_data["entity_id"] = entity_id
+
+        if domain == "light":
+            scoped_text = self._scope_text_for_entity(user_text, entity_id, target_state)
+            light_attrs = self._extract_light_attributes(
+                scoped_text, target_state
+            )
+            if light_attrs:
+                if service == "turn_off" and not re.search(r"\boff\b", scoped_text.lower()):
+                    service = "turn_on"
+                if service == "turn_on":
+                    service_data.update(light_attrs)
+
+        try:
+            await self.hass.services.async_call(
+                domain, service, service_data, blocking=True
+            )
+            action_state = {"status": "success", "action": f"{service} {entity_id}"}
+        except Exception as err:
+            _LOGGER.warning(
+                "Service call %s.%s failed for %s: %s", domain, service, entity_id, err
+            )
+            action_state = {"status": "error", "message": str(err)}
+
+        return {"kind": "action", "action_state": action_state, "decision": decision}
+
+    async def async_process(
+        self, user_input: conversation.ConversationInput
+    ) -> conversation.ConversationResult:
+        """Process a user conversation turn."""
+        session = async_get_clientsession(self.hass)
+        intent_response = intent.IntentResponse(language=user_input.language)
+
+        device_context, room_context = self._resolve_device_context(
+            user_input.device_id
+        )
+        try:
+            all_descriptions = await service_helper.async_get_all_descriptions(
+                self.hass
+            )
+            script_descriptions = all_descriptions.get("script", {})
+        except Exception as err:
+            _LOGGER.debug("Failed to load service descriptions: %s", err)
+            all_descriptions = {}
+            script_descriptions = {}
+
+        choices_array = self._build_choices_array(
+            room_context, user_input.text, script_descriptions
+        )
+        allowed_entries = self._extract_allowed_entries(choices_array)
+
+        sys1_template = self.config_data.get("sys1_prompt", self.default_sys1)
+        sys1_prompt = (
+            sys1_template.replace("{room}", room_context)
+            .replace("{device}", device_context)
+            .replace("{entities}", "")
+        )
+        current_time = datetime.datetime.now().strftime("%I:%M %p on %A, %B %d")
+        sys2_template = self.config_data.get("sys2_prompt", self.default_sys2)
+        sys2_prompt = (
+            sys2_template.replace("{time}", current_time)
+            .replace("{room}", room_context)
+            .replace("{device}", device_context)
+        )
+
+        multi_mode = self.config_data.get("multi_action_mode", DEFAULT_MULTI_ACTION_MODE)
+        if multi_mode == "single":
+            max_turns = 1
+        elif multi_mode == "until_done":
+            max_turns = MAX_UNTIL_DONE_SAFETY_TURNS
+        else:
+            max_turns = max(
+                1, int(self.config_data.get("max_action_turns", DEFAULT_MAX_ACTION_TURNS))
+            )
+
+        turn_results: list[dict[str, Any]] = []
+        executed_pairs: set[tuple[str, str]] = set()
+        is_chat = False
+
+        for turn_idx in range(max_turns):
+            if turn_idx == 0:
+                turn_choices = choices_array
+                turn_user_prompt = (
+                    f'Room: "{room_context}"\n'
+                    f'Device: "{device_context}"\n'
+                    f'Command: "{user_input.text}"'
+                )
+            else:
+                turn_choices = ["DONE"] + [
+                    c
+                    for c in choices_array
+                    if c != "CHAT"
+                    and tuple(c.split(" ", 2)[:2]) not in executed_pairs
+                ]
+                if len(turn_choices) <= 1:
+                    break
+                turn_user_prompt = (
+                    f'Room: "{room_context}"\n'
+                    f'Device: "{device_context}"\n'
+                    f'Command: "{user_input.text}"\n'
+                    f"Completed Actions: {json.dumps(turn_results)}\n"
+                    "Select the next remaining action, or DONE if all requested actions are complete."
+                )
+
+            try:
+                decision = await self._call_llm(
+                    session,
+                    self.config_data.get("sys1_provider"),
+                    self.config_data.get("sys1_model"),
+                    sys1_prompt,
+                    turn_user_prompt,
+                    choices_list=turn_choices,
+                )
+                _LOGGER.debug("System 1 turn %s decision: %s", turn_idx + 1, decision)
+                action_data = self._parse_decision(
+                    decision, user_input.text, allowed_entries=allowed_entries
+                )
+            except Exception as err:
+                _LOGGER.error("System 1 Error: %s", err)
+                if not turn_results:
+                    intent_response.async_set_speech("The decision model failed to respond.")
+                    return conversation.ConversationResult(
+                        response=intent_response,
+                        conversation_id=user_input.conversation_id,
                     )
-                else:
-                    if domain == "light":
-                        light_attrs = self._extract_light_attributes(
-                            user_input.text, target_state
-                        )
-                        if light_attrs:
-                            # In state_aware mode, an already-on light only offers TURN_OFF;
-                            # if the user asked for brightness/color/temp, apply via turn_on.
-                            if service == "turn_off" and not re.search(
-                                r"\boff\b", user_input.text.lower()
-                            ):
-                                service = "turn_on"
-                            if service == "turn_on":
-                                service_data.update(light_attrs)
-                    try:
-                        await self.hass.services.async_call(
-                            domain, service, service_data, blocking=True
-                        )
-                        action_state = {
-                            "status": "success",
-                            "action": f"{service} {entity_id}",
-                        }
-                    except Exception as err:
-                        _LOGGER.warning(
-                            "Service call %s.%s failed for %s: %s",
-                            domain,
-                            service,
-                            entity_id,
-                            err,
-                        )
-                        action_state = {"status": "error", "message": str(err)}
+                break
+
+            domain = action_data.get("domain")
+            entity_id = action_data.get("entity_id")
+
+            if action_data.get("rejected") or domain == "not_found":
+                if not turn_results:
+                    not_found_msg = (
+                        f"Device {entity_id} was not found."
+                        if entity_id and str(entity_id).lower() != "none"
+                        else "I could not find that device."
+                    )
+                    intent_response.async_set_speech(not_found_msg)
+                    return conversation.ConversationResult(
+                        response=intent_response,
+                        conversation_id=user_input.conversation_id,
+                    )
+                turn_results.append(
+                    {
+                        "kind": "action",
+                        "action_state": {
+                            "status": "error",
+                            "message": f"Device {entity_id} was not found.",
+                        },
+                        "decision": decision,
+                    }
+                )
+                break
+
+            if domain == "done":
+                break
 
             if domain == "chat":
+                if turn_idx == 0:
+                    is_chat = True
+                break
+
+            parts = decision.strip().split(" ", 2)
+            if len(parts) >= 2:
+                executed_pairs.add((parts[0].upper(), parts[1]))
+
+            result = await self._execute_single_decision(
+                session,
+                action_data,
+                decision,
+                user_input.text,
+                room_context,
+                device_context,
+                sys2_prompt,
+                allowed_entries,
+                all_descriptions,
+            )
+            turn_results.append(result)
+
+            # Parameterized scripts already produce a direct System 2 reply when single-turn.
+            if result.get("kind") == "script" and max_turns == 1:
+                intent_response.async_set_speech(result.get("direct_reply", "Done."))
+                return conversation.ConversationResult(
+                    response=intent_response,
+                    conversation_id=user_input.conversation_id,
+                )
+
+        if is_chat or not turn_results:
+            sys2_user = (
+                f'Room: "{room_context}"\n'
+                f'Device: "{device_context}"\n'
+                f'Question: "{user_input.text}"'
+            )
+        elif len(turn_results) == 1:
+            single = turn_results[0]
+            kind = single.get("kind")
+            if kind == "script" and single.get("direct_reply"):
+                intent_response.async_set_speech(single["direct_reply"])
+                return conversation.ConversationResult(
+                    response=intent_response,
+                    conversation_id=user_input.conversation_id,
+                )
+            if kind == "weather":
                 sys2_user = (
                     f'Room: "{room_context}"\n'
                     f'Device: "{device_context}"\n'
-                    f'Question: "{user_input.text}"'
+                    f'User Question: "{user_input.text}"\n'
+                    f"Weather Data: {json.dumps(single['data'])}"
+                )
+            elif kind == "sensor":
+                sys2_user = (
+                    f'Room: "{room_context}"\n'
+                    f'Device: "{device_context}"\n'
+                    f'User Question: "{user_input.text}"\n'
+                    f"Sensor Data: {json.dumps(single['data'])}"
+                )
+            elif kind == "media_info":
+                sys2_user = (
+                    f'Room: "{room_context}"\n'
+                    f'Device: "{device_context}"\n'
+                    f'User Question: "{user_input.text}"\n'
+                    f"Media Player Data: {json.dumps(single['data'])}"
+                )
+            elif kind == "climate_info":
+                sys2_user = (
+                    f'Room: "{room_context}"\n'
+                    f'Device: "{device_context}"\n'
+                    f'User Question: "{user_input.text}"\n'
+                    f"Climate Data: {json.dumps(single['data'])}"
                 )
             else:
                 sys2_user = (
                     f'Room: "{room_context}"\n'
                     f'Device: "{device_context}"\n'
                     f'User Command: "{user_input.text}"\n'
-                    f"Action State: {json.dumps(action_state)}\n"
-                    f"Decision Array Output: {decision}"
+                    f"Action State: {json.dumps(single.get('action_state', {}))}\n"
+                    f"Decision Array Output: {single.get('decision', '')}"
                 )
+        else:
+            sys2_user = (
+                f'Room: "{room_context}"\n'
+                f'Device: "{device_context}"\n'
+                f'User Command: "{user_input.text}"\n'
+                f"Multi-Action Results: {json.dumps(turn_results)}"
+            )
 
+        llm_api: llm.APIInstance | None = None
+        if is_chat or not turn_results:
+            llm_api_ids = self.config_data.get(CONF_LLM_HASS_API) or []
+            if isinstance(llm_api_ids, str):
+                llm_api_ids = [llm_api_ids]
+            if llm_api_ids:
+                llm_context = llm.LLMContext(
+                    platform="system_1_2_dual_ai",
+                    context=getattr(user_input, "context", None),
+                    language=user_input.language,
+                    assistant=conversation.DOMAIN,
+                    device_id=user_input.device_id,
+                    agent_id=getattr(self, "entity_id", None),
+                )
+                try:
+                    llm_api = await llm.async_get_api(
+                        self.hass, llm_api_ids, llm_context
+                    )
+                except HomeAssistantError as err:
+                    _LOGGER.warning(
+                        "Failed to load configured LLM APIs %s: %s",
+                        llm_api_ids,
+                        err,
+                    )
+
+        call_kwargs: dict[str, Any] = {"llm_api": llm_api} if llm_api is not None else {}
         try:
             spoken_reply = await self._call_llm(
                 session,
@@ -943,6 +1898,7 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 self.config_data.get("sys2_model"),
                 sys2_prompt,
                 sys2_user,
+                **call_kwargs,
             )
         except Exception as err:
             _LOGGER.error("System 2 Error: %s", err)

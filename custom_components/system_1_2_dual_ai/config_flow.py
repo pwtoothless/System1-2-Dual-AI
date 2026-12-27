@@ -10,7 +10,12 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_API_KEY, CONF_URL
 from homeassistant.core import callback
-from homeassistant.helpers import selector
+from homeassistant.helpers import llm, selector
+
+try:
+    from homeassistant.const import CONF_LLM_HASS_API
+except ImportError:  # pragma: no cover - fallback for older HA or stubs
+    CONF_LLM_HASS_API = "llm_hass_api"
 
 DOMAIN = "system_1_2_dual_ai"
 
@@ -21,6 +26,9 @@ DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
 DEFAULT_LM_STUDIO_URL = "http://localhost:1234/v1/chat/completions"
 DEFAULT_EXPOSED_ONLY = True
 DEFAULT_GRANULARITY = "full"
+DEFAULT_MULTI_ACTION_MODE = "max_turns"
+DEFAULT_MAX_ACTION_TURNS = 3
+DEFAULT_USE_MUSIC_ASSISTANT = False
 
 GRANULARITY_OPTIONS = [
     selector.SelectOptionDict(
@@ -36,6 +44,20 @@ GRANULARITY_OPTIONS = [
         label="Minimal (State-aware single action) — Recommended for 126–254 devices",
     ),
 ]
+MULTI_ACTION_MODE_OPTIONS = [
+    selector.SelectOptionDict(
+        value="single",
+        label="Single Action (1 System 1 turn)",
+    ),
+    selector.SelectOptionDict(
+        value="max_turns",
+        label="Multi-Action (Up to Max Turns)",
+    ),
+    selector.SelectOptionDict(
+        value="until_done",
+        label="Multi-Action (Loop until DONE)",
+    ),
+]
 DEFAULT_SYS1 = (
     "You are a smart home router. The user is in the '{room}' speaking via '{device}'. "
     "Pick the most appropriate action from the choices to fulfill the command. "
@@ -48,6 +70,33 @@ DEFAULT_SYS2 = (
     "If the user issued a device command, summarize the Action State into a natural, "
     "single-sentence spoken reply."
 )
+
+
+def _get_hass_api_options(hass: Any) -> list[selector.SelectOptionDict]:
+    """Dynamically discover all registered Home Assistant LLM / MCP APIs."""
+    if hass is None:
+        return []
+    return [
+        selector.SelectOptionDict(value=api.id, label=api.name)
+        for api in llm.async_get_apis(hass)
+    ]
+
+
+def _get_media_player_options(hass: Any) -> list[selector.SelectOptionDict]:
+    """Discover available media_player entities for optional Music Assistant selection."""
+    if hass is None or not hasattr(hass, "states"):
+        return []
+    options: list[selector.SelectOptionDict] = []
+    for state in hass.states.async_all():
+        if getattr(state, "domain", None) == "media_player":
+            friendly = getattr(state, "name", state.entity_id)
+            options.append(
+                selector.SelectOptionDict(
+                    value=state.entity_id,
+                    label=f"{friendly} ({state.entity_id})",
+                )
+            )
+    return options
 
 
 def _validate_models_input(
@@ -120,9 +169,12 @@ class System12DualAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             errors = _validate_models_input(self.providers, user_input)
             if not errors:
+                entry_data = {**self.providers, **user_input}
+                entry_data.setdefault(CONF_LLM_HASS_API, [])
+                entry_data.setdefault("music_assistant_players", [])
                 return self.async_create_entry(
                     title="System 1 & 2 Dual AI",
-                    data={**self.providers, **user_input},
+                    data=entry_data,
                 )
 
         schema: dict[Any, Any] = {
@@ -143,7 +195,45 @@ class System12DualAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     mode=selector.SelectSelectorMode.DROPDOWN,
                 )
             ),
+            vol.Required(
+                "multi_action_mode", default=DEFAULT_MULTI_ACTION_MODE
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=MULTI_ACTION_MODE_OPTIONS,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Required(
+                "max_action_turns", default=DEFAULT_MAX_ACTION_TURNS
+            ): vol.In([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            vol.Optional(
+                "use_music_assistant", default=DEFAULT_USE_MUSIC_ASSISTANT
+            ): bool,
         }
+
+        media_players = _get_media_player_options(self.hass)
+        if media_players:
+            schema[vol.Optional("music_assistant_players", default=[])] = (
+                selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=media_players,
+                        multiple=True,
+                        mode=selector.SelectSelectorMode.LIST,
+                    )
+                )
+            )
+
+        hass_apis = _get_hass_api_options(self.hass)
+        if hass_apis:
+            schema[vol.Optional(CONF_LLM_HASS_API, default=[])] = (
+                selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=hass_apis,
+                        multiple=True,
+                        mode=selector.SelectSelectorMode.LIST,
+                    )
+                )
+            )
 
         selected = {self.providers["sys1_provider"], self.providers["sys2_provider"]}
         if "OpenRouter" in selected:
@@ -208,9 +298,12 @@ class System12DualAIOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             errors = _validate_models_input(self.providers, user_input)
             if not errors:
+                new_options = {**self.providers, **user_input}
+                new_options.setdefault(CONF_LLM_HASS_API, [])
+                new_options.setdefault("music_assistant_players", [])
                 return self.async_create_entry(
                     title="",
-                    data={**self.providers, **user_input},
+                    data=new_options,
                 )
 
         opts = self.config_entry.options
@@ -253,7 +346,73 @@ class System12DualAIOptionsFlow(config_entries.OptionsFlow):
                     mode=selector.SelectSelectorMode.DROPDOWN,
                 )
             ),
+            vol.Required(
+                "multi_action_mode",
+                default=opts.get(
+                    "multi_action_mode",
+                    data.get("multi_action_mode", DEFAULT_MULTI_ACTION_MODE),
+                ),
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=MULTI_ACTION_MODE_OPTIONS,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Required(
+                "max_action_turns",
+                default=opts.get(
+                    "max_action_turns",
+                    data.get("max_action_turns", DEFAULT_MAX_ACTION_TURNS),
+                ),
+            ): vol.In([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            vol.Optional(
+                "use_music_assistant",
+                default=opts.get(
+                    "use_music_assistant",
+                    data.get("use_music_assistant", DEFAULT_USE_MUSIC_ASSISTANT),
+                ),
+            ): bool,
         }
+
+        media_players = _get_media_player_options(self.hass)
+        valid_mp_ids = {mp["value"] for mp in media_players}
+        raw_mps = opts.get(
+            "music_assistant_players", data.get("music_assistant_players", [])
+        )
+        if isinstance(raw_mps, str):
+            raw_mps = [raw_mps]
+        default_mps = [
+            mp_id for mp_id in (raw_mps or []) if mp_id in valid_mp_ids
+        ]
+        if media_players:
+            schema[vol.Optional("music_assistant_players", default=default_mps)] = (
+                selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=media_players,
+                        multiple=True,
+                        mode=selector.SelectSelectorMode.LIST,
+                    )
+                )
+            )
+
+        hass_apis = _get_hass_api_options(self.hass)
+        valid_api_ids = {api["value"] for api in hass_apis}
+        raw_apis = opts.get(CONF_LLM_HASS_API, data.get(CONF_LLM_HASS_API, []))
+        if isinstance(raw_apis, str):
+            raw_apis = [raw_apis]
+        default_apis = [
+            api_id for api_id in (raw_apis or []) if api_id in valid_api_ids
+        ]
+        if hass_apis:
+            schema[vol.Optional(CONF_LLM_HASS_API, default=default_apis)] = (
+                selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=hass_apis,
+                        multiple=True,
+                        mode=selector.SelectSelectorMode.LIST,
+                    )
+                )
+            )
 
         selected = {self.providers["sys1_provider"], self.providers["sys2_provider"]}
         if "OpenRouter" in selected:
