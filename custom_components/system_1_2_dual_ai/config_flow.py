@@ -22,6 +22,7 @@ DEFAULT_NAME = "System 1 & 2 Dual AI"
 
 PROVIDERS = ["Ollama", "LM Studio", "OpenRouter"]
 CONF_LM_STUDIO_URL = "lm_studio_url"
+CONF_SYS1_STRUCTURED_OUTPUT = "sys1_structured_output"
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
 DEFAULT_LM_STUDIO_URL = "http://localhost:1234/v1/chat/completions"
@@ -30,6 +31,7 @@ DEFAULT_GRANULARITY = "full"
 DEFAULT_MULTI_ACTION_MODE = "max_turns"
 DEFAULT_MAX_ACTION_TURNS = 3
 DEFAULT_USE_MUSIC_ASSISTANT = False
+DEFAULT_SYS1_STRUCTURED_OUTPUT = True
 
 GRANULARITY_OPTIONS = [
     selector.SelectOptionDict(
@@ -208,6 +210,10 @@ class System12DualAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Optional("sys1_prompt", default=DEFAULT_SYS1): selector.TextSelector(
                 selector.TextSelectorConfig(multiline=True)
             ),
+            vol.Optional(
+                CONF_SYS1_STRUCTURED_OUTPUT,
+                default=DEFAULT_SYS1_STRUCTURED_OUTPUT,
+            ): bool,
             vol.Required("sys2_model", default="anthropic/claude-3.5-sonnet"): str,
             vol.Optional("sys2_prompt", default=DEFAULT_SYS2): selector.TextSelector(
                 selector.TextSelectorConfig(multiline=True)
@@ -363,6 +369,16 @@ class System12DualAIOptionsFlow(config_entries.OptionsFlow):
                 "sys1_prompt",
                 default=opts.get("sys1_prompt", data.get("sys1_prompt", DEFAULT_SYS1)),
             ): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
+            vol.Optional(
+                CONF_SYS1_STRUCTURED_OUTPUT,
+                default=opts.get(
+                    CONF_SYS1_STRUCTURED_OUTPUT,
+                    data.get(
+                        CONF_SYS1_STRUCTURED_OUTPUT,
+                        DEFAULT_SYS1_STRUCTURED_OUTPUT,
+                    ),
+                ),
+            ): bool,
             vol.Required(
                 "sys2_model",
                 default=opts.get(

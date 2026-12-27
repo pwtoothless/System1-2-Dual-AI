@@ -37,6 +37,7 @@ User Command ("Turn on Desk LED's in Peytons Room")
 
 ## Features
 
+- **Configurable Structured Output for System 1:** Optional JSON Schema `enum` constraint (**Prefer Structured Output for System 1**, enabled by default) for LM Studio, OpenAI-compatible endpoints, OpenRouter chat models, and native Ollama `/api/generate`—guaranteeing exact choice output with automatic fallback to plain-text routing if the server rejects it.
 - **Hybrid Provider Routing:** Mix and match **Ollama** (local), **LM Studio** (local OpenAI-compatible `/v1/chat/completions`), and **OpenRouter** (cloud) independently for System 1 and System 2.
 - **Native OpenRouter Decisions API Support:** Automatically routes decision models (`perplexity/pplx-decider*`, `liquid/d1.1`, `typesafe/*`, or any model containing `decider`/`decision`) to OpenRouter's `/api/alpha/decisions` endpoint using the structured `state` + `questions` schema.
 - **Security-First Default (`Assist-Exposed Entities Only`):** Enabled by default so System 1 can only see and control entities you explicitly expose under **Settings → Voice Assistants → Expose**.
@@ -110,6 +111,7 @@ System 1 only needs to select `TURN_ON <light.entity>`—it does **not** need se
 3. **Step 2 — Configure Models & Credentials:**
    - **System 1 Model:** e.g. `perplexity/pplx-decider-flash-v1.3:free` (OpenRouter) or `tev1-4b-decision` (Ollama).
    - **System 1 Prompt:** Supports `{room}` and `{device}` (resolved from the triggering Assist device and its Area). The default prompt instructs the router to prefer devices in `{room}` when no room is specified, match natural phrasing/synonyms, and select `CHAT` only for non-device requests.
+   - **Prefer Structured Output for System 1:** Checked (`true`) by default. Sends a strict JSON Schema `enum` containing the exact allowed choices (using OpenAI `response_format` for LM Studio / OpenRouter chat models / OpenAI-compatible Ollama, or `format` for native Ollama `/api/generate`). If a server or model rejects structured output (HTTP `400`/`422`), the integration automatically logs a warning and falls back to the plain-text choice prompt. OpenRouter's native `/api/alpha/decisions` endpoint is already natively structured and unaffected. See [Structured Output for System 1 (Pros & Cons)](#structured-output-for-system-1-pros--cons) below.
    - **System 2 Model:** e.g. `anthropic/claude-3.5-sonnet`, `google/gemini-2.0-flash-001`, or a local Ollama model.
    - **System 2 Prompt:** Supports `{time}`, `{room}`, and `{device}`. The default prompt instructs the assistant to summarize only verified `Action State` / data payloads and never claim a device changed on a `CHAT` turn without a confirmed tool result. On `CHAT` turns where System 1 executed no device action, the integration also automatically appends a runtime no-action safety guard (even when using a custom System 2 prompt) so smaller models do not hallucinate completed device actions.
    - **Assist-Exposed Entities Only:** Checked (`true`) by default for security.
@@ -174,6 +176,24 @@ Inspects each entity's current state and generates only the opposite action (`TU
 - **Cons:**
   - If an entity's state in Home Assistant is out of sync with the physical device (e.g., a bulb is physically off but HA still shows `on`), saying `"turn on the light"` will not have a `TURN_ON` choice available.
   - Does not offer `TOGGLE`.
+
+---
+
+## Structured Output for System 1 (Pros & Cons)
+
+When **Prefer Structured Output for System 1** is enabled (default), the integration constrains System 1 to return valid JSON matching `{"choice": "<exact allowed choice>"}` using a strict JSON Schema `enum` of the current turn's `AVAILABLE CHOICES`. If the endpoint returns HTTP `400` or `422` rejecting the schema, it automatically logs a warning and retries once using the plain-text method (`stop: ["\n", "</think>"]`).
+
+### Pros
+- **Eliminates rambling and malformed output:** Models can only emit an exact choice string from the list—preventing single-line chatter or mid-sentence self-corrections that would otherwise be mis-parsed (e.g., `TOGGLE ... Wait, use TURN_OFF`).
+- **Higher routing reliability on smaller/decision models:** Grammar-constrained decoding forces the model to choose directly from valid options instead of drifting into prose or returning invalid entity IDs.
+- **Safer multi-turn and parameterized script choices:** Exact JSON values avoid truncation bugs on long script parameter templates or entity labels.
+- **Automatic graceful fallback:** Servers/models that do not support JSON Schema `enum` automatically fall back to the plain-text prompt without breaking Assist.
+
+### Cons
+- **Extra latency or grammar compilation overhead:** On local backends (especially MLX / llama.cpp / Ollama), compiling a strict `enum` grammar for 100–255 choices can add slight prompt/decode overhead on the first token compared to unconstrained text.
+- **Not supported by every provider or model:** Older OpenAI-compatible servers, some OpenRouter upstream routes, or certain fine-tunes reject `response_format: json_schema` (causing a wasted retry HTTP `400`/`422` until you uncheck the option).
+- **Can force a valid-looking wrong choice instead of `CHAT`:** If a model is uncertain, constrained decoding guarantees syntactic validity—not semantic accuracy—so a weak model may still pick a nearby action (such as `TOGGLE` instead of `TURN_ON`) rather than asking for clarification.
+- **OpenRouter Decisions API does not need it:** Models routed to `/api/alpha/decisions` already enforce `criteria` natively, so this toggle only applies to chat-completions and native Ollama endpoints.
 
 ---
 

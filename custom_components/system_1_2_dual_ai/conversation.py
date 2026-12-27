@@ -71,7 +71,9 @@ ACTION_SERVICE_MAP = {
 
 MAX_DECISION_CHOICES = 255
 CONF_LM_STUDIO_URL = "lm_studio_url"
+CONF_SYS1_STRUCTURED_OUTPUT = "sys1_structured_output"
 DEFAULT_NAME = "System 1 & 2 Dual AI"
+DEFAULT_SYS1_STRUCTURED_OUTPUT = True
 MAX_TOOL_ITERATIONS = 5
 DEFAULT_MULTI_ACTION_MODE = "max_turns"
 DEFAULT_MAX_ACTION_TURNS = 3
@@ -154,6 +156,40 @@ def _normalize_text(text: str) -> str:
 def _strip_thinking(text: str) -> str:
     """Remove <think>...</think> reasoning blocks from spoken replies."""
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+
+def _build_decision_json_schema(choices_list: list[str]) -> dict[str, Any]:
+    """Build a strict JSON Schema constraining System 1 to an exact choice enum."""
+    return {
+        "type": "object",
+        "properties": {
+            "choice": {
+                "type": "string",
+                "enum": list(choices_list),
+            }
+        },
+        "required": ["choice"],
+        "additionalProperties": False,
+    }
+
+
+def _extract_structured_choice(raw: str) -> str | None:
+    """Extract the 'choice' value from a structured JSON decision response, if present."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    if not cleaned.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(cleaned)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if isinstance(parsed, dict) and isinstance(parsed.get("choice"), str):
+        return parsed["choice"].strip()
+    return None
 
 
 def _format_llm_tool(
@@ -334,84 +370,147 @@ class DualModelConversationEntity(conversation.ConversationEntity):
         user_prompt: str,
         choices_list: list[str] | None,
         provider_label: str,
+        headers: dict[str, str] | None = None,
+        timeout_s: int = 45,
     ) -> str:
         """Call an OpenAI-compatible /v1/chat/completions endpoint."""
-        sys_prompt_final = sys_prompt
-        if choices_list:
-            sys_prompt_final += (
-                "\n\nAVAILABLE CHOICES:\n"
-                + "\n".join(choices_list)
-                + "\n\nReply ONLY with the exact text of one of the choices above."
+        use_structured = bool(
+            choices_list
+            and self.config_data.get(
+                CONF_SYS1_STRUCTURED_OUTPUT, DEFAULT_SYS1_STRUCTURED_OUTPUT
             )
+        )
 
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": sys_prompt_final},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.0,
-            "stream": False,
-        }
-        if choices_list:
-            # Stop right after the chosen line so small/decision models do not
-            # ramble or loop until the HTTP timeout fires.
-            payload["max_tokens"] = 128
-            payload["stop"] = ["\n", "</think>"]
-        async with session.post(
-            url, json=payload, timeout=aiohttp.ClientTimeout(total=45)
-        ) as resp:
-            if resp.status >= 400:
-                body = await resp.text()
-                raise RuntimeError(
-                    f"{provider_label} HTTP {resp.status}: {body[:500]}"
-                )
-            res = await resp.json()
-            if "error" in res:
-                raise RuntimeError(str(res["error"]))
-            choices = res.get("choices") or []
-            if not choices:
-                raise RuntimeError(f"{provider_label} returned no choices")
-            first_choice = choices[0]
-            message = first_choice.get("message") or {}
-            finish_reason = first_choice.get("finish_reason")
-            reasoning_content = str(message.get("reasoning_content") or "").strip()
-            raw = str(message.get("content") or "").strip()
-            if not raw:
-                if reasoning_content or finish_reason == "length":
-                    _LOGGER.warning(
-                        "%s model '%s' returned empty content (finish_reason=%s, "
-                        "reasoning_chars=%s); it may be a reasoning model that spent "
-                        "its token budget before outputting an answer.",
-                        provider_label,
-                        model,
-                        finish_reason,
-                        len(reasoning_content),
-                    )
-                else:
-                    _LOGGER.warning(
-                        "%s model '%s' returned empty content (finish_reason=%s).",
-                        provider_label,
-                        model,
-                        finish_reason,
-                    )
+        async def _send(with_structured: bool) -> tuple[int, dict[str, Any] | str]:
+            sys_prompt_final = sys_prompt
             if choices_list:
-                # Use the first non-empty line in case the server ignores stop.
-                non_empty_lines = [
-                    line.strip() for line in raw.splitlines() if line.strip()
-                ]
-                if len(non_empty_lines) > 1:
-                    _LOGGER.warning(
-                        "System 1 (%s model '%s') returned multi-line output (%s lines); "
-                        "using first line %r. Consider enabling Structured Output or "
-                        "switching to a non-reasoning router model.",
-                        provider_label,
-                        model,
-                        len(non_empty_lines),
-                        non_empty_lines[0][:160],
-                    )
-                return non_empty_lines[0] if non_empty_lines else raw
-            return _strip_thinking(raw)
+                instruction = (
+                    'Reply ONLY with valid JSON matching {"choice": "<exact choice>"}.'
+                    if with_structured
+                    else "Reply ONLY with the exact text of one of the choices above."
+                )
+                sys_prompt_final += (
+                    "\n\nAVAILABLE CHOICES:\n"
+                    + "\n".join(choices_list)
+                    + f"\n\n{instruction}"
+                )
+
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": sys_prompt_final},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.0,
+                "stream": False,
+            }
+            if choices_list:
+                # Stop right after the chosen line in plain-text mode so small/decision
+                # models do not ramble or loop until the HTTP timeout fires.
+                payload["max_tokens"] = 128
+                if with_structured:
+                    payload["response_format"] = {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "system1_decision",
+                            "strict": True,
+                            "schema": _build_decision_json_schema(choices_list),
+                        },
+                    }
+                else:
+                    payload["stop"] = ["\n", "</think>"]
+
+            post_kwargs: dict[str, Any] = {
+                "json": payload,
+                "timeout": aiohttp.ClientTimeout(total=timeout_s),
+            }
+            if headers:
+                post_kwargs["headers"] = headers
+
+            async with session.post(url, **post_kwargs) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    return resp.status, body[:500]
+                return resp.status, await resp.json()
+
+        status, res_or_body = await _send(use_structured)
+        if (
+            use_structured
+            and status in (400, 422)
+        ):
+            _LOGGER.warning(
+                "System 1 (%s model '%s') rejected structured output (HTTP %s: %s); "
+                "falling back to plain-text choice prompt. Disable 'Prefer Structured Output' "
+                "in options to skip this retry.",
+                provider_label,
+                model,
+                status,
+                res_or_body,
+            )
+            use_structured = False
+            status, res_or_body = await _send(False)
+
+        if status >= 400:
+            raise RuntimeError(f"{provider_label} HTTP {status}: {res_or_body}")
+        res = res_or_body
+        if not isinstance(res, dict):
+            raise RuntimeError(f"{provider_label} returned an unexpected response")
+        if "error" in res:
+            raise RuntimeError(str(res["error"]))
+        choices = res.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"{provider_label} returned no choices")
+        first_choice = choices[0]
+        message = first_choice.get("message") or {}
+        finish_reason = first_choice.get("finish_reason")
+        reasoning_content = str(message.get("reasoning_content") or "").strip()
+        raw = str(message.get("content") or "").strip()
+        if not raw:
+            if reasoning_content or finish_reason == "length":
+                _LOGGER.warning(
+                    "%s model '%s' returned empty content (finish_reason=%s, "
+                    "reasoning_chars=%s); it may be a reasoning model that spent "
+                    "its token budget before outputting an answer.",
+                    provider_label,
+                    model,
+                    finish_reason,
+                    len(reasoning_content),
+                )
+            else:
+                _LOGGER.warning(
+                    "%s model '%s' returned empty content (finish_reason=%s).",
+                    provider_label,
+                    model,
+                    finish_reason,
+                )
+        if choices_list:
+            structured_choice = _extract_structured_choice(raw)
+            if structured_choice is not None:
+                return structured_choice
+            if use_structured and raw:
+                _LOGGER.warning(
+                    "System 1 (%s model '%s') did not return valid structured JSON "
+                    "choice (%r); falling back to plain-text first-line parsing.",
+                    provider_label,
+                    model,
+                    raw[:200],
+                )
+            # Use the first non-empty line in case the server ignores stop.
+            non_empty_lines = [
+                line.strip() for line in raw.splitlines() if line.strip()
+            ]
+            if len(non_empty_lines) > 1:
+                _LOGGER.warning(
+                    "System 1 (%s model '%s') returned multi-line output (%s lines); "
+                    "using first line %r. Consider enabling Structured Output or "
+                    "switching to a non-reasoning router model.",
+                    provider_label,
+                    model,
+                    len(non_empty_lines),
+                    non_empty_lines[0][:160],
+                )
+            return non_empty_lines[0] if non_empty_lines else raw
+        return _strip_thinking(raw)
 
     async def _run_tool_loop(
         self,
@@ -645,31 +744,77 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     llm_api,
                 )
 
-            full_prompt = f"{effective_sys_prompt}\n\n{user_prompt}"
-            if choices_list:
-                full_prompt += (
-                    "\n\nAVAILABLE CHOICES:\n"
-                    + "\n".join(choices_list)
-                    + "\n\nReply ONLY with the exact text of one of the choices above."
+            use_structured = bool(
+                choices_list
+                and self.config_data.get(
+                    CONF_SYS1_STRUCTURED_OUTPUT, DEFAULT_SYS1_STRUCTURED_OUTPUT
                 )
+            )
 
-            payload = {
-                "model": model,
-                "prompt": full_prompt,
-                "stream": False,
-                "options": {"temperature": 0.0},
-            }
-            async with session.post(
-                url, json=payload, timeout=aiohttp.ClientTimeout(total=20)
-            ) as resp:
-                if resp.status >= 400:
-                    body = await resp.text()
-                    raise RuntimeError(f"Ollama HTTP {resp.status}: {body[:200]}")
-                res = await resp.json()
-                if "error" in res:
-                    raise RuntimeError(str(res["error"]))
-                raw = str(res.get("response", "")).strip()
-                return raw if choices_list else _strip_thinking(raw)
+            async def _post_ollama(with_structured: bool) -> tuple[int, dict[str, Any] | str]:
+                full_prompt = f"{effective_sys_prompt}\n\n{user_prompt}"
+                if choices_list:
+                    instruction = (
+                        'Reply ONLY with valid JSON matching {"choice": "<exact choice>"}.'
+                        if with_structured
+                        else "Reply ONLY with the exact text of one of the choices above."
+                    )
+                    full_prompt += (
+                        "\n\nAVAILABLE CHOICES:\n"
+                        + "\n".join(choices_list)
+                        + f"\n\n{instruction}"
+                    )
+
+                payload: dict[str, Any] = {
+                    "model": model,
+                    "prompt": full_prompt,
+                    "stream": False,
+                    "options": {"temperature": 0.0},
+                }
+                if with_structured and choices_list:
+                    payload["format"] = _build_decision_json_schema(choices_list)
+
+                async with session.post(
+                    url, json=payload, timeout=aiohttp.ClientTimeout(total=20)
+                ) as resp:
+                    if resp.status >= 400:
+                        body = await resp.text()
+                        return resp.status, body[:200]
+                    return resp.status, await resp.json()
+
+            status, res_or_body = await _post_ollama(use_structured)
+            if use_structured and status in (400, 422):
+                _LOGGER.warning(
+                    "System 1 (Ollama model '%s') rejected structured output (HTTP %s: %s); "
+                    "falling back to plain-text choice prompt. Disable 'Prefer Structured Output' "
+                    "in options to skip this retry.",
+                    model,
+                    status,
+                    res_or_body,
+                )
+                use_structured = False
+                status, res_or_body = await _post_ollama(False)
+            if status >= 400:
+                raise RuntimeError(f"Ollama HTTP {status}: {res_or_body}")
+            res = res_or_body
+            if not isinstance(res, dict):
+                raise RuntimeError("Ollama returned an unexpected response")
+            if "error" in res:
+                raise RuntimeError(str(res["error"]))
+            raw = str(res.get("response", "")).strip()
+            if choices_list:
+                structured_choice = _extract_structured_choice(raw)
+                if structured_choice is not None:
+                    return structured_choice
+                if use_structured and raw:
+                    _LOGGER.warning(
+                        "System 1 (Ollama model '%s') did not return valid structured JSON "
+                        "choice (%r); falling back to raw text.",
+                        model,
+                        raw[:200],
+                    )
+                return raw
+            return _strip_thinking(raw)
 
         if provider == "LM Studio":
             raw_url = self.config_data.get(CONF_LM_STUDIO_URL) or self.config_data.get(
@@ -750,22 +895,17 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                         llm_api,
                     )
 
-                sys_prompt_final = effective_sys_prompt
-                if choices_list:
-                    sys_prompt_final += (
-                        "\n\nAVAILABLE CHOICES:\n"
-                        + "\n".join(choices_list)
-                        + "\n\nReply ONLY with the exact text of one of the choices above."
-                    )
-
-                payload = {
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": sys_prompt_final},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "temperature": 0.0,
-                }
+                return await self._call_openai_chat_completions(
+                    session,
+                    api_url,
+                    model,
+                    effective_sys_prompt,
+                    user_prompt,
+                    choices_list,
+                    provider_label="OpenRouter",
+                    headers=headers,
+                    timeout_s=15,
+                )
 
             async with session.post(
                 api_url,

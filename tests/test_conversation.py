@@ -539,6 +539,7 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
 
     async def test_lm_studio_provider_sends_messages_and_normalizes_url(self) -> None:
         self.entity.config_data["lm_studio_url"] = "http://127.0.0.1:1234"
+        self.entity.config_data["sys1_structured_output"] = False
         session = self._make_mock_session(
             {"choices": [{"message": {"content": "CHAT"}}]}
         )
@@ -570,6 +571,7 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
 
     async def test_lm_studio_decision_uses_first_non_empty_line_on_looping_output(self) -> None:
         self.entity.config_data["lm_studio_url"] = "http://127.0.0.1:1234"
+        self.entity.config_data["sys1_structured_output"] = False
         session = self._make_mock_session(
             {
                 "choices": [
@@ -595,6 +597,7 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
 
     async def test_ollama_with_chat_completions_url_sends_messages(self) -> None:
         self.entity.config_data["url"] = "http://127.0.0.1:1234/v1/chat/completions"
+        self.entity.config_data["sys1_structured_output"] = False
         session = self._make_mock_session(
             {"choices": [{"message": {"content": "CHAT"}}]}
         )
@@ -617,6 +620,7 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
 
     async def test_ollama_with_generate_url_keeps_native_prompt_payload(self) -> None:
         self.entity.config_data["url"] = "http://127.0.0.1:11434/api/generate"
+        self.entity.config_data["sys1_structured_output"] = False
         session = self._make_mock_session({"response": "CHAT"})
 
         result = await self.entity._call_llm(
@@ -1615,6 +1619,117 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(res.response.speech["plain"]["speech"], conv_module.ERROR_SPEECH)
         self.assertTrue(any("System 1 Error" in m for m in cm.output))
+
+    async def test_structured_output_for_system1_and_fallback(self) -> None:
+        self.entity.config_data["lm_studio_url"] = "http://127.0.0.1:1234"
+        self.entity.config_data["sys1_structured_output"] = True
+        choices = ["CHAT", "TURN_ON light.kitchen (Kitchen Light)"]
+
+        # 1) LM Studio structured output sends response_format JSON schema enum and parses choice
+        structured_session = self._make_mock_session(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": '{"choice": "TURN_ON light.kitchen (Kitchen Light)"}'
+                        },
+                    }
+                ]
+            }
+        )
+        res = await self.entity._call_llm(
+            structured_session,
+            "LM Studio",
+            "nvidia-nemotron-3.5-decision-8b-mlx",
+            "Router",
+            'Command: "Turn on kitchen light"',
+            choices_list=choices,
+        )
+        self.assertEqual(res, "TURN_ON light.kitchen (Kitchen Light)")
+        sent_payload = structured_session.post.call_args.kwargs["json"]
+        self.assertIn("response_format", sent_payload)
+        self.assertNotIn("stop", sent_payload)
+        self.assertEqual(
+            sent_payload["response_format"]["json_schema"]["schema"]["properties"][
+                "choice"
+            ]["enum"],
+            choices,
+        )
+
+        # 2) HTTP 400 rejecting response_format falls back cleanly to plain-text mode
+        class _FakeResp:
+            def __init__(self, status: int, body: dict | str) -> None:
+                self.status = status
+                self._body = body
+
+            async def json(self):
+                return self._body
+
+            async def text(self):
+                return self._body if isinstance(self._body, str) else json.dumps(self._body)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        sent_payloads: list[dict] = []
+        resp_queue = [
+            _FakeResp(400, "response_format not supported"),
+            _FakeResp(200, {"choices": [{"message": {"content": "CHAT"}}]}),
+        ]
+
+        class _FallbackSession:
+            def post(self, url, **kwargs):
+                sent_payloads.append(kwargs["json"])
+                return resp_queue.pop(0)
+
+        with self.assertLogs(conv_module._LOGGER, level="WARNING") as cm:
+            fallback_res = await self.entity._call_llm(
+                _FallbackSession(),
+                "LM Studio",
+                "legacy-model",
+                "Router",
+                'Command: "Hello"',
+                choices_list=choices,
+            )
+        self.assertEqual(fallback_res, "CHAT")
+        self.assertEqual(len(sent_payloads), 2)
+        self.assertIn("response_format", sent_payloads[0])
+        self.assertNotIn("response_format", sent_payloads[1])
+        self.assertEqual(sent_payloads[1]["stop"], ["\n", "</think>"])
+        self.assertTrue(any("rejected structured output" in m for m in cm.output))
+
+        # 3) Ollama native /api/generate sends format JSON schema and parses response
+        self.entity.config_data["url"] = "http://127.0.0.1:11434/api/generate"
+        ollama_session = self._make_mock_session(
+            {"response": '{"choice": "TURN_ON light.kitchen (Kitchen Light)"}'}
+        )
+        ollama_res = await self.entity._call_llm(
+            ollama_session,
+            "Ollama",
+            "tev1-4b-decision",
+            "Router",
+            'Command: "Turn on kitchen light"',
+            choices_list=choices,
+        )
+        self.assertEqual(ollama_res, "TURN_ON light.kitchen (Kitchen Light)")
+        ollama_payload = ollama_session.post.call_args.kwargs["json"]
+        self.assertIn("format", ollama_payload)
+        self.assertEqual(ollama_payload["format"]["properties"]["choice"]["enum"], choices)
+
+        # 4) Config flow includes sys1_structured_output checkbox
+        flow = cf_module.System12DualAIConfigFlow()
+        flow.hass = MagicMock()
+        flow.hass.states = _FakeStates([])
+        flow.providers = {"sys1_provider": "LM Studio", "sys2_provider": "LM Studio"}
+        shown: list[dict] = []
+        flow.async_show_form = lambda **kwargs: shown.append(kwargs) or kwargs
+        with patch.object(cf_module.llm, "async_get_apis", return_value=[]):
+            await flow.async_step_models()
+        self.assertIn("sys1_structured_output", shown[0]["data_schema"])
 
 
 if __name__ == "__main__":

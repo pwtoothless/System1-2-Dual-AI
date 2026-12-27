@@ -16,6 +16,7 @@
         "data": {
           "sys1_model": "System 1 Model",
           "sys1_prompt": "System 1 Prompt",
+          "sys1_structured_output": "Prefer Structured Output for System 1 (JSON Schema enum; falls back automatically if unsupported)",
           "sys2_model": "System 2 Model",
           "sys2_prompt": "System 2 Prompt",
           "exposed_only": "Assist-Exposed Entities Only (Recommended for security)",
@@ -54,6 +55,7 @@
         "data": {
           "sys1_model": "System 1 Model",
           "sys1_prompt": "System 1 Prompt",
+          "sys1_structured_output": "Prefer Structured Output for System 1 (JSON Schema enum; falls back automatically if unsupported)",
           "sys2_model": "System 2 Model",
           "sys2_prompt": "System 2 Prompt",
           "exposed_only": "Assist-Exposed Entities Only (Recommended for security)",
