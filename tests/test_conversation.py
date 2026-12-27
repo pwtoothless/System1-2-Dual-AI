@@ -1755,6 +1755,38 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
             self.assertIn("System 2", desc)
             self.assertIn("System 1 never calls MCP tools", desc)
 
+    async def test_omits_unknown_area_and_device_placeholders_from_prompts(self) -> None:
+        # Both unknown -> omitted from both system and user prompts
+        formatted_sys1 = conv_module._format_system_prompt(
+            cf_module.DEFAULT_SYS1, "Unknown Area", "Unknown Device"
+        )
+        self.assertNotIn("Unknown Area", formatted_sys1)
+        self.assertNotIn("Unknown Device", formatted_sys1)
+        self.assertIn("across all rooms", formatted_sys1)
+
+        # Old saved prompt format also strips "Unknown Area" / "Unknown Device"
+        old_tpl = (
+            "You are a smart home router. The user is in the '{room}' speaking via '{device}'. "
+            "Pick the most appropriate action from the choices to fulfill the command."
+        )
+        formatted_old = conv_module._format_system_prompt(
+            old_tpl, "Unknown Area", "Unknown Device"
+        )
+        self.assertNotIn("Unknown Area", formatted_old)
+        self.assertNotIn("Unknown Device", formatted_old)
+
+        self.assertEqual(
+            conv_module._format_location_lines("Unknown Area", "Unknown Device"), ""
+        )
+        self.assertEqual(
+            conv_module._format_location_lines("Kitchen", "Unknown Device"),
+            'Room: "Kitchen"\n',
+        )
+        self.assertEqual(
+            conv_module._format_location_lines("Unknown Area", "Voice PE"),
+            'Device: "Voice PE"\n',
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
