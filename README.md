@@ -198,3 +198,11 @@ By default, **Assist-Exposed Entities Only** is **enabled (`true`)**.
     - **HTTP 429:** A `:free` OpenRouter model hit an upstream shared rate limit—retry shortly or switch to a paid/BYOK or local Ollama model.
 - **Assistant says a device was turned on, but nothing happened:**
   - Ensure the target entity is not `unavailable` in Home Assistant and is exposed to Assist (when **Assist-Exposed Entities Only** is enabled).
+  - Check **Settings → System → Logs** for `custom_components.system_1_2_dual_ai.conversation` to see whether System 1 routed the command to `CHAT`, returned empty content (common when a reasoning model puts text in `reasoning_content` or hits `max_tokens`), emitted trailing rambling text after a choice, or had a System 2 tool call fail.
+- **Debugging edge cases with verbose logs:**
+  - Add the following to `configuration.yaml` (or set it via the `logger.set_level` action) to inspect routing decisions, offered choice counts, and System 2 tool calls:
+    ```yaml
+    logger:
+      logs:
+        custom_components.system_1_2_dual_ai.conversation: debug
+    ```

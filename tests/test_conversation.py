@@ -1405,6 +1405,83 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
         self.assertIn("no device-control tools are available", seen_sys2_prompts[0])
         self.assertIn("Never claim a device was turned on", seen_sys2_prompts[0])
 
+    async def test_enhanced_edge_case_logging(self) -> None:
+        self.entity.config_data["lm_studio_url"] = "http://127.0.0.1:1234"
+        empty_reasoning_session = self._make_mock_session(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {
+                            "content": "",
+                            "reasoning_content": "Thinking about which light to toggle...",
+                        },
+                    }
+                ]
+            }
+        )
+        with self.assertLogs(conv_module._LOGGER, level="WARNING") as cm:
+            res = await self.entity._call_llm(
+                empty_reasoning_session,
+                "LM Studio",
+                "lfm3-1.7b-mlx",
+                "Router",
+                "Turn on light",
+                choices_list=["CHAT", "TURN_ON light.kitchen (Kitchen Light)"],
+            )
+        self.assertEqual(res, "")
+        self.assertTrue(any("empty content" in m and "reasoning_chars=" in m for m in cm.output))
+
+        # Multi-line rambling decision logs a warning and uses the first line
+        multiline_session = self._make_mock_session(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "TURN_ON light.kitchen (Kitchen Light)\nExtra explanation"
+                        },
+                    }
+                ]
+            }
+        )
+        with self.assertLogs(conv_module._LOGGER, level="WARNING") as cm:
+            res = await self.entity._call_llm(
+                multiline_session,
+                "LM Studio",
+                "router-model",
+                "Router",
+                "Turn on light",
+                choices_list=["CHAT", "TURN_ON light.kitchen (Kitchen Light)"],
+            )
+        self.assertEqual(res, "TURN_ON light.kitchen (Kitchen Light)")
+        self.assertTrue(any("multi-line output" in m for m in cm.output))
+
+        # Empty decision string warns before falling back to CHAT
+        with self.assertLogs(conv_module._LOGGER, level="WARNING") as cm:
+            parsed = self.entity._parse_decision("", "Turn on light")
+        self.assertEqual(parsed["domain"], "chat")
+        self.assertTrue(any("empty decision" in m for m in cm.output))
+
+        # Tool returning invalid JSON args or error payload logs clear warnings
+        llm_api = MagicMock()
+        llm_api.async_call_tool = AsyncMock(
+            return_value=MagicMock(data={"error": "No entities matched"}, error=True)
+        )
+        with self.assertLogs(conv_module._LOGGER, level="WARNING") as cm:
+            bad_json_res = await conv_module._execute_llm_tool(
+                llm_api, "HassTurnOn", "{bad json", "tc-1"
+            )
+        self.assertIn("error", bad_json_res)
+        self.assertTrue(any("invalid JSON arguments" in m for m in cm.output))
+
+        with self.assertLogs(conv_module._LOGGER, level="WARNING") as cm:
+            tool_err_res = await conv_module._execute_llm_tool(
+                llm_api, "HassTurnOn", '{"name": "light"}', "tc-2"
+            )
+        self.assertTrue(tool_err_res["error"])
+        self.assertTrue(any("reported an error" in m for m in cm.output))
+
 
 if __name__ == "__main__":
     unittest.main()

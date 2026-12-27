@@ -193,13 +193,25 @@ async def _execute_llm_tool(
         try:
             parsed = json.loads(raw_args)
         except json.JSONDecodeError as err:
+            _LOGGER.warning(
+                "System 2 tool '%s' received invalid JSON arguments: %s (raw=%r)",
+                tool_name,
+                err,
+                raw_args[:200],
+            )
             return {"error": f"Invalid JSON arguments for {tool_name}: {err}"}
         if not isinstance(parsed, dict):
+            _LOGGER.warning(
+                "System 2 tool '%s' expected JSON object arguments but got %s",
+                tool_name,
+                type(parsed).__name__,
+            )
             return {"error": f"Tool arguments for {tool_name} must be a JSON object."}
         tool_args = parsed
     else:
         tool_args = {}
 
+    arg_keys = sorted(tool_args.keys())
     try:
         result = await llm_api.async_call_tool(
             llm.ToolInput(
@@ -209,10 +221,37 @@ async def _execute_llm_tool(
             )
         )
         if hasattr(result, "data"):
-            return {"data": result.data, "error": getattr(result, "error", False)}
+            is_error = bool(getattr(result, "error", False))
+            if is_error:
+                _LOGGER.warning(
+                    "System 2 tool '%s' reported an error (arg_keys=%s): %s",
+                    tool_name,
+                    arg_keys,
+                    str(result.data)[:300],
+                )
+            elif isinstance(result.data, dict) and result.data.get("error"):
+                _LOGGER.warning(
+                    "System 2 tool '%s' returned an error payload (arg_keys=%s): %s",
+                    tool_name,
+                    arg_keys,
+                    str(result.data)[:300],
+                )
+            return {"data": result.data, "error": is_error}
+        if isinstance(result, dict) and result.get("error"):
+            _LOGGER.warning(
+                "System 2 tool '%s' returned an error payload (arg_keys=%s): %s",
+                tool_name,
+                arg_keys,
+                str(result)[:300],
+            )
         return {"data": result, "error": False}
     except Exception as err:
-        _LOGGER.warning("LLM/MCP tool %s failed: %s", tool_name, err)
+        _LOGGER.warning(
+            "System 2 tool '%s' raised an exception (arg_keys=%s): %s",
+            tool_name,
+            arg_keys,
+            err,
+        )
         return {"error": str(err)}
 
 
@@ -332,14 +371,45 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             choices = res.get("choices") or []
             if not choices:
                 raise RuntimeError(f"{provider_label} returned no choices")
-            raw = str(choices[0]["message"]["content"]).strip()
+            first_choice = choices[0]
+            message = first_choice.get("message") or {}
+            finish_reason = first_choice.get("finish_reason")
+            reasoning_content = str(message.get("reasoning_content") or "").strip()
+            raw = str(message.get("content") or "").strip()
+            if not raw:
+                if reasoning_content or finish_reason == "length":
+                    _LOGGER.warning(
+                        "%s model '%s' returned empty content (finish_reason=%s, "
+                        "reasoning_chars=%s); it may be a reasoning model that spent "
+                        "its token budget before outputting an answer.",
+                        provider_label,
+                        model,
+                        finish_reason,
+                        len(reasoning_content),
+                    )
+                else:
+                    _LOGGER.warning(
+                        "%s model '%s' returned empty content (finish_reason=%s).",
+                        provider_label,
+                        model,
+                        finish_reason,
+                    )
             if choices_list:
                 # Use the first non-empty line in case the server ignores stop.
-                for line in raw.splitlines():
-                    cleaned = line.strip()
-                    if cleaned:
-                        return cleaned
-                return raw
+                non_empty_lines = [
+                    line.strip() for line in raw.splitlines() if line.strip()
+                ]
+                if len(non_empty_lines) > 1:
+                    _LOGGER.warning(
+                        "System 1 (%s model '%s') returned multi-line output (%s lines); "
+                        "using first line %r. Consider enabling Structured Output or "
+                        "switching to a non-reasoning router model.",
+                        provider_label,
+                        model,
+                        len(non_empty_lines),
+                        non_empty_lines[0][:160],
+                    )
+                return non_empty_lines[0] if non_empty_lines else raw
             return _strip_thinking(raw)
 
     async def _run_tool_loop(
@@ -402,11 +472,23 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 return choices[0]["message"]
 
         used_tools = False
-        for _ in range(MAX_TOOL_ITERATIONS):
+        for iteration in range(1, MAX_TOOL_ITERATIONS + 1):
             msg = await _post_chat(include_tools=True)
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
-                reply = _strip_thinking(str(msg.get("content") or ""))
+                raw_content = str(msg.get("content") or "")
+                reply = _strip_thinking(raw_content)
+                if not reply:
+                    reasoning_chars = len(str(msg.get("reasoning_content") or "").strip())
+                    _LOGGER.warning(
+                        "System 2 (%s model '%s') returned empty reply content after "
+                        "%s tool iteration(s) (used_tools=%s, reasoning_chars=%s).",
+                        provider,
+                        model,
+                        iteration,
+                        used_tools,
+                        reasoning_chars,
+                    )
                 return reply or ("Done." if used_tools else "")
 
             used_tools = True
@@ -423,10 +505,19 @@ class DualModelConversationEntity(conversation.ConversationEntity):
 
             for tc in tool_calls:
                 fn = tc.get("function") or {}
+                fn_name = str(fn.get("name") or "")
                 tc_id = str(tc.get("id") or ulid_now())
+                _LOGGER.debug(
+                    "System 2 (%s model '%s') invoking tool '%s' (iteration %s/%s).",
+                    provider,
+                    model,
+                    fn_name,
+                    iteration,
+                    MAX_TOOL_ITERATIONS,
+                )
                 res_payload = await _execute_llm_tool(
                     llm_api,
-                    str(fn.get("name") or ""),
+                    fn_name,
                     fn.get("arguments"),
                     tc_id,
                 )
@@ -438,6 +529,13 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     tool_msg["tool_call_id"] = tc_id
                 messages.append(tool_msg)
 
+        _LOGGER.warning(
+            "System 2 (%s model '%s') hit MAX_TOOL_ITERATIONS (%s) without producing "
+            "a final text response.",
+            provider,
+            model,
+            MAX_TOOL_ITERATIONS,
+        )
         final_msg = await _post_chat(include_tools=False)
         return _strip_thinking(str(final_msg.get("content") or "")) or "Done."
 
@@ -916,7 +1014,15 @@ class DualModelConversationEntity(conversation.ConversationEntity):
     ) -> dict[str, Any]:
         """Parse System 1's selected choice into a service call dict."""
         cleaned = (decision or "").strip()
-        if not cleaned or cleaned.upper() == "CHAT":
+        if not cleaned:
+            _LOGGER.warning(
+                "System 1 returned an empty decision for command %r; defaulting to CHAT. "
+                "Check whether your System 1 model is emitting reasoning text or hitting "
+                "max_tokens before producing a choice.",
+                raw_text,
+            )
+            return {"domain": "chat", "service": "chat", "entity_id": "none"}
+        if cleaned.upper() == "CHAT":
             return {"domain": "chat", "service": "chat", "entity_id": "none"}
         if cleaned.upper() == "DONE":
             return {"domain": "done", "service": "done", "entity_id": "none"}
@@ -927,9 +1033,14 @@ class DualModelConversationEntity(conversation.ConversationEntity):
 
         if allowed_entries is not None and (action, entity_id) not in allowed_entries:
             _LOGGER.warning(
-                "Rejected System 1 decision not in offered choices: action=%s entity_id=%s",
+                "Rejected System 1 decision not in offered choices: action=%s "
+                "entity_id=%s raw_decision=%r command=%r (offered_choices=%s). "
+                "Consider enabling Structured Output or checking Assist exposure.",
                 action,
                 entity_id,
+                cleaned[:200],
+                raw_text,
+                len(allowed_entries),
             )
             return {
                 "domain": "not_found",
@@ -1782,12 +1893,41 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     turn_user_prompt,
                     choices_list=turn_choices,
                 )
-                _LOGGER.debug("System 1 turn %s decision: %s", turn_idx + 1, decision)
+                if (
+                    raw_choice := decision.strip()
+                ) and raw_choice.upper() not in ("CHAT", "DONE") and ")" in raw_choice:
+                    trailing = raw_choice.split(")", 1)[1].strip()
+                    if trailing and not trailing.startswith("{"):
+                        _LOGGER.warning(
+                            "System 1 (%s model '%s') included unexpected trailing text "
+                            "after choice on turn %s: %r. Only the leading action/entity "
+                            "was parsed; enable Structured Output to prevent rambling.",
+                            self.config_data.get("sys1_provider"),
+                            self.config_data.get("sys1_model"),
+                            turn_idx + 1,
+                            raw_choice[:200],
+                        )
+                _LOGGER.debug(
+                    "System 1 (%s/%s) turn %s decision for %r (choices=%s): %s",
+                    self.config_data.get("sys1_provider"),
+                    self.config_data.get("sys1_model"),
+                    turn_idx + 1,
+                    user_input.text,
+                    len(turn_choices),
+                    decision,
+                )
                 action_data = self._parse_decision(
                     decision, user_input.text, allowed_entries=allowed_entries
                 )
             except Exception as err:
-                _LOGGER.error("System 1 Error: %s", err)
+                _LOGGER.error(
+                    "System 1 Error (%s model '%s', turn %s, command=%r): %s",
+                    self.config_data.get("sys1_provider"),
+                    self.config_data.get("sys1_model"),
+                    turn_idx + 1,
+                    user_input.text,
+                    err,
+                )
                 if not turn_results:
                     intent_response.async_set_speech("The decision model failed to respond.")
                     return conversation.ConversationResult(
@@ -1829,6 +1969,16 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             if domain == "chat":
                 if turn_idx == 0:
                     is_chat = True
+                    _LOGGER.info(
+                        "System 1 (%s/%s) routed command %r to CHAT "
+                        "(room=%r, device=%r, offered_choices=%s).",
+                        self.config_data.get("sys1_provider"),
+                        self.config_data.get("sys1_model"),
+                        user_input.text,
+                        room_context,
+                        device_context,
+                        len(turn_choices),
+                    )
                 break
 
             parts = decision.strip().split(" ", 2)
@@ -1933,9 +2083,15 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                     llm_api = await llm.async_get_api(
                         self.hass, llm_api_ids, llm_context
                     )
+                    _LOGGER.debug(
+                        "Loaded System 2 LLM/MCP APIs %s (%s tool(s)) for CHAT turn.",
+                        llm_api_ids,
+                        len(getattr(llm_api, "tools", None) or []),
+                    )
                 except HomeAssistantError as err:
                     _LOGGER.warning(
-                        "Failed to load configured LLM APIs %s: %s",
+                        "Failed to load configured System 2 LLM/MCP APIs %s: %s. "
+                        "Verify those integrations are enabled in Home Assistant.",
                         llm_api_ids,
                         err,
                     )
@@ -1959,7 +2115,15 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 **call_kwargs,
             )
         except Exception as err:
-            _LOGGER.error("System 2 Error: %s", err)
+            _LOGGER.error(
+                "System 2 Error (%s model '%s', is_chat=%s, tools_loaded=%s, command=%r): %s",
+                self.config_data.get("sys2_provider"),
+                self.config_data.get("sys2_model"),
+                is_chat,
+                bool(llm_api is not None and getattr(llm_api, "tools", None)),
+                user_input.text,
+                err,
+            )
             spoken_reply = "Action completed, but the reply generator failed."
 
         intent_response.async_set_speech(spoken_reply)
