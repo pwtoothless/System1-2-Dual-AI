@@ -3,8 +3,9 @@
     "step": {
       "user": {
         "title": "Select AI Providers",
-        "description": "Choose the LLM providers for System 1 (fast router) and System 2 (response generator).",
+        "description": "Name this hub and choose the LLM providers for System 1 (fast router) and System 2 (response generator).",
         "data": {
+          "name": "Hub Name (optional; helps identify multiple hubs)",
           "sys1_provider": "System 1 Provider (Router)",
           "sys2_provider": "System 2 Provider (Responder)"
         }
@@ -40,8 +41,9 @@
     "step": {
       "init": {
         "title": "Select AI Providers",
-        "description": "Update the LLM providers for System 1 and System 2.",
+        "description": "Update the hub name and LLM providers for System 1 and System 2.",
         "data": {
+          "name": "Hub Name (optional; helps identify multiple hubs)",
           "sys1_provider": "System 1 Provider (Router)",
           "sys2_provider": "System 2 Provider (Responder)"
         }

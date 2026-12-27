@@ -46,7 +46,7 @@ User Command ("Turn on Desk LED's in Peytons Room")
 - **Weather & Forecast Support:** Includes Assist-exposed `weather.*` entities as `GET_WEATHER` choices in System 1, automatically fetching current conditions plus `daily` and `hourly` forecasts (`weather.get_forecasts`) for System 2 to answer today/tomorrow weather questions.
 - **Originating Device & Room Context:** Resolves both the speaking satellite device (`{device}`) and its area (`{room}`) from `device_id` and passes them to both System 1 and System 2.
 - **Light Brightness, Color & White Temperature:** Extracts percentage brightness (`brightness_pct`), warm/cool white presets (`color_temp_kelvin`), and named RGB colors (`rgb_color`) directly from your command when turning on lights—without adding extra choices to the 255-option decision budget.
-- **Live Options Flow:** Update providers, models, prompts, security scope, granularity, AI/MCP tools, and credentials from the UI at any time without removing the integration.
+- **Live Options Flow & Custom Hub Naming:** Name each hub during setup or when editing options so multiple instances are easy to tell apart in **Devices & Services** and **Voice Assistants**, and update providers, models, prompts, security scope, granularity, AI/MCP tools, and credentials from the UI at any time without removing the integration.
 - **Media Player Controls, Now-Playing & Music Assistant:** Supports `GET_MEDIA_INFO` (asking what song/artist is playing), explicit transport actions (`MEDIA_PLAY`, `MEDIA_PAUSE`, `MEDIA_NEXT`, `MEDIA_PREVIOUS`) in **Full** mode, compact `MEDIA_CONTROL` (resolved by System 2 JSON) in **Compact**/**Minimal** modes, and optional **Music Assistant** integration (`MEDIA_QUEUE` / `MEDIA_TRANSFER` for adding/removing queue items and transferring music between exposed speakers).
 - **Indoor Temperature & Humidity Sensors:** Automatically includes Assist-exposed `sensor.*` entities with `device_class` `temperature` or `humidity` as `GET_SENSOR` choices—without flooding the 255-option cap with unrelated sensors.
 - **Thermostat & Climate Controls (`SET_CLIMATE` / `GET_CLIMATE`):** Supports setting target temperatures (clamped to `min_temp`–`max_temp`), HVAC modes (`heat`, `cool`, `heat_cool`, `auto`, `dry`, `fan_only`, `off`), preset modes, and fan modes, plus querying current thermostat state.
@@ -103,7 +103,8 @@ System 1 only needs to select `TURN_ON <light.entity>`—it does **not** need se
 ## Configuration
 
 1. Go to **Settings → Devices & Services → + Add Integration** and search for **System 1 & 2 Dual AI**.
-2. **Step 1 — Select AI Providers:**
+2. **Step 1 — Name Hub & Select AI Providers:**
+   - Optionally enter a **Hub Name** (defaults to `System 1 & 2 Dual AI`). This sets both the integration entry title in **Settings → Devices & Services** and the conversation agent name in **Settings → Voice Assistants**, making it easy to identify and edit the right hub when running multiple instances.
    - Choose `Ollama`, `LM Studio`, or `OpenRouter` for **System 1 Provider (Router)**.
    - Choose `Ollama`, `LM Studio`, or `OpenRouter` for **System 2 Provider (Responder)**.
 3. **Step 2 — Configure Models & Credentials:**

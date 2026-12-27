@@ -101,6 +101,7 @@ def _install_ha_stubs() -> None:
     exposed_mod.async_should_expose = lambda hass, domain, eid: True
     const_mod.CONF_API_KEY = "api_key"
     const_mod.CONF_LLM_HASS_API = "llm_hass_api"
+    const_mod.CONF_NAME = "name"
     const_mod.CONF_URL = "url"
 
     class ConfigFlow:
@@ -1268,6 +1269,111 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
             res.response.speech["plain"]["speech"],
             "Set desk LED strip to blue and turned on bed LED strip.",
         )
+
+    async def test_config_flow_and_options_hub_naming(self) -> None:
+        flow = cf_module.System12DualAIConfigFlow()
+        flow.hass = MagicMock()
+        flow.hass.states = _FakeStates([])
+        created_entries: list[dict] = []
+        flow.async_create_entry = lambda **kwargs: created_entries.append(kwargs) or kwargs
+        shown_forms: list[dict] = []
+        flow.async_show_form = lambda **kwargs: shown_forms.append(kwargs) or kwargs
+
+        # Initial form includes optional hub name field with default
+        await flow.async_step_user()
+        self.assertIn("name", shown_forms[0]["data_schema"])
+
+        # Custom hub name sets config entry title and stores trimmed name
+        flow.providers = {
+            "name": "  Kitchen Fast AI  ",
+            "sys1_provider": "Ollama",
+            "sys2_provider": "OpenRouter",
+        }
+        await flow.async_step_models(
+            {
+                "sys1_model": "tev1-4b-decision",
+                "sys2_model": "anthropic/claude-3.5-sonnet",
+                "url": "http://localhost:11434/api/generate",
+                "api_key": "test-key",
+            }
+        )
+        self.assertEqual(created_entries[0]["title"], "Kitchen Fast AI")
+        self.assertEqual(created_entries[0]["data"]["name"], "Kitchen Fast AI")
+
+        # Blank hub name falls back to default title
+        flow.providers = {
+            "name": "   ",
+            "sys1_provider": "Ollama",
+            "sys2_provider": "OpenRouter",
+        }
+        await flow.async_step_models(
+            {
+                "sys1_model": "tev1-4b-decision",
+                "sys2_model": "anthropic/claude-3.5-sonnet",
+                "url": "http://localhost:11434/api/generate",
+                "api_key": "test-key",
+            }
+        )
+        self.assertEqual(created_entries[1]["title"], cf_module.DEFAULT_NAME)
+        self.assertEqual(created_entries[1]["data"]["name"], cf_module.DEFAULT_NAME)
+
+        # Options flow shows current title and updates entry title on save
+        opts_flow = cf_module.System12DualAIOptionsFlow()
+        opts_flow.hass = MagicMock()
+        opts_flow.hass.states = _FakeStates([])
+        opts_flow.hass.config_entries = MagicMock()
+        opts_flow.config_entry = MagicMock(
+            title="Kitchen Fast AI",
+            data={"name": "Kitchen Fast AI"},
+            options={},
+        )
+        opts_forms: list[dict] = []
+        opts_flow.async_show_form = lambda **kwargs: opts_forms.append(kwargs) or kwargs
+        opts_created: list[dict] = []
+        opts_flow.async_create_entry = lambda **kwargs: opts_created.append(kwargs) or kwargs
+
+        await opts_flow.async_step_init()
+        self.assertIn("name", opts_forms[0]["data_schema"])
+
+        opts_flow.providers = {
+            "name": "Office Smart Hub",
+            "sys1_provider": "Ollama",
+            "sys2_provider": "OpenRouter",
+        }
+        await opts_flow.async_step_models(
+            {
+                "sys1_model": "tev1-4b-decision",
+                "sys2_model": "anthropic/claude-3.5-sonnet",
+                "url": "http://localhost:11434/api/generate",
+                "api_key": "test-key",
+            }
+        )
+        opts_flow.hass.config_entries.async_update_entry.assert_called_once_with(
+            opts_flow.config_entry,
+            title="Office Smart Hub",
+        )
+        self.assertEqual(opts_created[0]["data"]["name"], "Office Smart Hub")
+
+        # Conversation entity uses hub name (and falls back to default when unset)
+        named_entity = DualModelConversationEntity(
+            self.hass, "entry-2", {"name": "  Office Smart Hub  "}
+        )
+        self.assertEqual(named_entity._attr_name, "Office Smart Hub")
+
+        default_entity = DualModelConversationEntity(self.hass, "entry-3", {})
+        self.assertEqual(default_entity._attr_name, conv_module.DEFAULT_NAME)
+
+        # async_setup_entry inherits config_entry.title when CONF_NAME is missing
+        added: list = []
+        entry = MagicMock(
+            entry_id="entry-4",
+            title="Bedroom Hub",
+            data={},
+            options={},
+        )
+        await conv_module.async_setup_entry(self.hass, entry, added.extend)
+        self.assertEqual(len(added), 1)
+        self.assertEqual(added[0]._attr_name, "Bedroom Hub")
 
 
 if __name__ == "__main__":

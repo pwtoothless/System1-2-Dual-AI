@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import voluptuous as vol
 
 from homeassistant import config_entries
-from homeassistant.const import CONF_API_KEY, CONF_URL
+from homeassistant.const import CONF_API_KEY, CONF_NAME, CONF_URL
 from homeassistant.core import callback
 from homeassistant.helpers import llm, selector
 
@@ -18,6 +18,7 @@ except ImportError:  # pragma: no cover - fallback for older HA or stubs
     CONF_LLM_HASS_API = "llm_hass_api"
 
 DOMAIN = "system_1_2_dual_ai"
+DEFAULT_NAME = "System 1 & 2 Dual AI"
 
 PROVIDERS = ["Ollama", "LM Studio", "OpenRouter"]
 CONF_LM_STUDIO_URL = "lm_studio_url"
@@ -99,6 +100,15 @@ def _get_media_player_options(hass: Any) -> list[selector.SelectOptionDict]:
     return options
 
 
+def _normalize_hub_name(raw_name: Any) -> str:
+    """Return a trimmed hub name, falling back to the default integration title."""
+    if isinstance(raw_name, str):
+        cleaned = raw_name.strip()
+        if cleaned:
+            return cleaned
+    return DEFAULT_NAME
+
+
 def _validate_models_input(
     providers: dict[str, Any], user_input: dict[str, Any]
 ) -> dict[str, str]:
@@ -153,6 +163,7 @@ class System12DualAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="user",
             data_schema=vol.Schema(
                 {
+                    vol.Optional(CONF_NAME, default=DEFAULT_NAME): str,
                     vol.Required("sys1_provider", default="Ollama"): vol.In(PROVIDERS),
                     vol.Required("sys2_provider", default="OpenRouter"): vol.In(
                         PROVIDERS
@@ -169,11 +180,12 @@ class System12DualAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             errors = _validate_models_input(self.providers, user_input)
             if not errors:
-                entry_data = {**self.providers, **user_input}
+                hub_name = _normalize_hub_name(self.providers.get(CONF_NAME))
+                entry_data = {**self.providers, **user_input, CONF_NAME: hub_name}
                 entry_data.setdefault(CONF_LLM_HASS_API, [])
                 entry_data.setdefault("music_assistant_players", [])
                 return self.async_create_entry(
-                    title="System 1 & 2 Dual AI",
+                    title=hub_name,
                     data=entry_data,
                 )
 
@@ -269,11 +281,16 @@ class System12DualAIOptionsFlow(config_entries.OptionsFlow):
 
         opts = self.config_entry.options
         data = self.config_entry.data
+        current_name = _normalize_hub_name(
+            getattr(self.config_entry, "title", None)
+            or opts.get(CONF_NAME, data.get(CONF_NAME, DEFAULT_NAME))
+        )
 
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
                 {
+                    vol.Optional(CONF_NAME, default=current_name): str,
                     vol.Required(
                         "sys1_provider",
                         default=opts.get(
@@ -298,9 +315,23 @@ class System12DualAIOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             errors = _validate_models_input(self.providers, user_input)
             if not errors:
-                new_options = {**self.providers, **user_input}
+                hub_name = _normalize_hub_name(
+                    self.providers.get(
+                        CONF_NAME,
+                        getattr(self.config_entry, "title", None),
+                    )
+                )
+                new_options = {**self.providers, **user_input, CONF_NAME: hub_name}
                 new_options.setdefault(CONF_LLM_HASS_API, [])
                 new_options.setdefault("music_assistant_players", [])
+                if (
+                    self.hass is not None
+                    and getattr(self.config_entry, "title", None) != hub_name
+                ):
+                    self.hass.config_entries.async_update_entry(
+                        self.config_entry,
+                        title=hub_name,
+                    )
                 return self.async_create_entry(
                     title="",
                     data=new_options,
