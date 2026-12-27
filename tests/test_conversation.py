@@ -1731,6 +1731,30 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
             await flow.async_step_models()
         self.assertIn("sys1_structured_output", shown[0]["data_schema"])
 
+    def test_strings_and_translations_sync_and_mcp_system2_label(self) -> None:
+        strings_path = (
+            REPO_ROOT / "custom_components" / "system_1_2_dual_ai" / "strings.json"
+        )
+        en_path = (
+            REPO_ROOT
+            / "custom_components"
+            / "system_1_2_dual_ai"
+            / "translations"
+            / "en.json"
+        )
+        strings = json.loads(strings_path.read_text(encoding="utf-8"))
+        en = json.loads(en_path.read_text(encoding="utf-8"))
+        self.assertEqual(strings, en)
+
+        for section in ("config", "options"):
+            step = strings[section]["step"]["models"]
+            label = step["data"]["llm_hass_api"]
+            desc = step["data_description"]["llm_hass_api"]
+            self.assertIn("System 2", label)
+            self.assertIn("not System 1", label)
+            self.assertIn("System 2", desc)
+            self.assertIn("System 1 never calls MCP tools", desc)
+
 
 if __name__ == "__main__":
     unittest.main()

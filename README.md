@@ -120,7 +120,7 @@ System 1 only needs to select `TURN_ON <light.entity>`—it does **not** need se
    - **Max Actions Per Request:** Maximum System 1 turns (`1`–`10`, default `3`) when using `Up to Max Turns` mode.
    - **Using Music Assistant:** Enable to unlock `MEDIA_QUEUE` / `MEDIA_TRANSFER` (and queue/transfer actions in `MEDIA_CONTROL`).
    - **Music Assistant Players (optional):** Leave empty to auto-discover Music Assistant players, or manually select specific `media_player` entities.
-   - **Control Home Assistant / AI Tools (MCP):** Optional multi-select populated dynamically from your installed Home Assistant LLM / MCP integrations (none selected by default). Selected tools are available to System 2 during `CHAT` turns.
+   - **Control Home Assistant / AI Tools (MCP) — Used by System 2 only (not System 1):** Optional multi-select populated dynamically from your installed Home Assistant LLM / MCP integrations (none selected by default). Selected MCP servers and tools are provided **only** to **System 2** during `CHAT` turns—**System 1** never calls MCP tools.
    - **OpenRouter API Key** (shown if either provider is OpenRouter) / **Ollama Generate URL** (shown if either provider is Ollama) / **LM Studio URL** (shown if either provider is LM Studio; base URLs like `http://host:1234` or `http://host:1234/v1` are automatically normalized to `/v1/chat/completions`).
 4. **Assign to a Voice Assistant:**
    - Go to **Settings → Voice Assistants**, create or edit an assistant, and set **Conversation agent** to **System 1 & 2 Dual AI**.

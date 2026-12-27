@@ -25,10 +25,13 @@
           "max_action_turns": "Max Actions Per Request (when using Max Turns mode)",
           "use_music_assistant": "Using Music Assistant (enables queue & transfer actions)",
           "music_assistant_players": "Music Assistant Players (optional manual override; leave empty for auto-discovery)",
-          "llm_hass_api": "Control Home Assistant / AI Tools (MCP)",
+          "llm_hass_api": "Control Home Assistant / AI Tools (MCP) — Used by System 2 only (not System 1)",
           "api_key": "OpenRouter API Key",
           "url": "Ollama Generate URL",
           "lm_studio_url": "LM Studio URL"
+        },
+        "data_description": {
+          "llm_hass_api": "Selected Home Assistant LLM APIs and MCP servers/tools are passed only to the System 2 model during CHAT turns. System 1 never calls MCP tools."
         }
       }
     },
@@ -64,10 +67,13 @@
           "max_action_turns": "Max Actions Per Request (when using Max Turns mode)",
           "use_music_assistant": "Using Music Assistant (enables queue & transfer actions)",
           "music_assistant_players": "Music Assistant Players (optional manual override; leave empty for auto-discovery)",
-          "llm_hass_api": "Control Home Assistant / AI Tools (MCP)",
+          "llm_hass_api": "Control Home Assistant / AI Tools (MCP) — Used by System 2 only (not System 1)",
           "api_key": "OpenRouter API Key",
           "url": "Ollama Generate URL",
           "lm_studio_url": "LM Studio URL"
+        },
+        "data_description": {
+          "llm_hass_api": "Selected Home Assistant LLM APIs and MCP servers/tools are passed only to the System 2 model during CHAT turns. System 1 never calls MCP tools."
         }
       }
     },
