@@ -560,10 +560,37 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(called_payload["model"], "nvidia-nemotron-3.5-decision-8b-mlx")
         self.assertEqual(called_payload["temperature"], 0.0)
         self.assertFalse(called_payload["stream"])
+        self.assertEqual(called_payload["max_tokens"], 128)
+        self.assertEqual(called_payload["stop"], ["\n", "</think>"])
         self.assertEqual(len(called_payload["messages"]), 2)
         self.assertEqual(called_payload["messages"][0]["role"], "system")
         self.assertIn("AVAILABLE CHOICES:", called_payload["messages"][0]["content"])
         self.assertEqual(called_payload["messages"][1]["role"], "user")
+
+    async def test_lm_studio_decision_uses_first_non_empty_line_on_looping_output(self) -> None:
+        self.entity.config_data["lm_studio_url"] = "http://127.0.0.1:1234"
+        session = self._make_mock_session(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "CHAT\n\nThis is a general command. CHAT.</think>CHAT"
+                        }
+                    }
+                ]
+            }
+        )
+
+        result = await self.entity._call_llm(
+            session,
+            "LM Studio",
+            "nvidia-nemotron-3.5-decision-8b-mlx",
+            "You are a smart home router.",
+            'Command: "test"',
+            choices_list=["CHAT"],
+        )
+
+        self.assertEqual(result, "CHAT")
 
     async def test_ollama_with_chat_completions_url_sends_messages(self) -> None:
         self.entity.config_data["url"] = "http://127.0.0.1:1234/v1/chat/completions"
