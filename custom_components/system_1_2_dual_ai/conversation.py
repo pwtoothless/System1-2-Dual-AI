@@ -77,6 +77,19 @@ DEFAULT_MULTI_ACTION_MODE = "max_turns"
 DEFAULT_MAX_ACTION_TURNS = 3
 MAX_UNTIL_DONE_SAFETY_TURNS = 10
 
+NO_ACTION_CHAT_TOOLS_GUARD = (
+    "IMPORTANT: No smart home device action was executed by the router on this turn. "
+    "Only claim a device was changed if a tool call in this turn explicitly succeeds. "
+    "If the user asked to control a device and tool execution fails, report that failure "
+    "clearly instead of assuming success."
+)
+NO_ACTION_NO_TOOLS_GUARD = (
+    "IMPORTANT: No smart home device action was executed and no device-control tools are "
+    "available on this turn. Never claim a device was turned on, off, or modified. "
+    "If the user asked to control a device, politely explain that you could not match or "
+    "perform that action; otherwise answer their question concisely."
+)
+
 CLIMATE_HVAC_SYNONYMS: dict[str, str] = {
     "heat/cool": "heat_cool",
     "heat and cool": "heat_cool",
@@ -241,16 +254,30 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             else DEFAULT_NAME
         )
         self.default_sys1 = (
-            "You are a smart home router. The user is in the '{room}' speaking via '{device}'. "
-            "Pick the most appropriate action from the choices to fulfill the command. "
-            "If the user asks a general question, select 'CHAT'."
+            "You are a fast, deterministic smart home command router. "
+            "The user is in '{room}' speaking via '{device}'. "
+            "Choose the single best action from AVAILABLE CHOICES to fulfill the user's request. "
+            "If the user refers to a device without naming a room (for example, 'the light' or "
+            "'the fan'), prefer matching devices located in '{room}'. "
+            "Match natural phrasing and synonyms (such as 'lamp', 'lights', 'turn up', or "
+            "'switch off') to the closest available choice. "
+            "Select 'CHAT' ONLY for general questions, greetings, external-tool requests, or "
+            "requests that cannot be fulfilled by any available device, script, scene, weather, "
+            "sensor, climate, or media choice. "
+            "Never select 'CHAT' when an available choice can directly fulfill a smart home command."
         )
         self.default_sys2 = (
-            "You are a helpful smart home AI. The current time is {time}. "
+            "You are a helpful, concise smart home assistant. "
+            "The current time is {time}. "
             "The user is in '{room}' speaking via '{device}'. "
-            "If the user asked a question, answer it concisely. "
-            "If the user issued a device command, summarize the Action State into a natural, "
-            "single-sentence spoken reply."
+            "Follow the provided context strictly and keep replies natural and brief for voice output. "
+            "When Action State or Multi-Action Results are provided, summarize what actually "
+            "succeeded or failed in a single concise sentence. "
+            "When Weather Data, Sensor Data, Media Player Data, or Climate Data is provided, "
+            "answer using only those values. "
+            "When no Action State is provided (a CHAT turn), answer concisely or use any "
+            "available tools—never invent or claim that a smart home device was changed unless "
+            "a tool call or Action State confirms it succeeded."
         )
 
     @property
@@ -1912,6 +1939,14 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                         llm_api_ids,
                         err,
                     )
+
+        if is_chat or not turn_results:
+            chat_guard = (
+                NO_ACTION_CHAT_TOOLS_GUARD
+                if llm_api is not None and getattr(llm_api, "tools", None)
+                else NO_ACTION_NO_TOOLS_GUARD
+            )
+            sys2_prompt = f"{sys2_prompt}\n\n{chat_guard}"
 
         call_kwargs: dict[str, Any] = {"llm_api": llm_api} if llm_api is not None else {}
         try:

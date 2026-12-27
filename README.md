@@ -109,9 +109,9 @@ System 1 only needs to select `TURN_ON <light.entity>`—it does **not** need se
    - Choose `Ollama`, `LM Studio`, or `OpenRouter` for **System 2 Provider (Responder)**.
 3. **Step 2 — Configure Models & Credentials:**
    - **System 1 Model:** e.g. `perplexity/pplx-decider-flash-v1.3:free` (OpenRouter) or `tev1-4b-decision` (Ollama).
-   - **System 1 Prompt:** Supports `{room}` (resolved from the triggering Assist device's Area).
+   - **System 1 Prompt:** Supports `{room}` and `{device}` (resolved from the triggering Assist device and its Area). The default prompt instructs the router to prefer devices in `{room}` when no room is specified, match natural phrasing/synonyms, and select `CHAT` only for non-device requests.
    - **System 2 Model:** e.g. `anthropic/claude-3.5-sonnet`, `google/gemini-2.0-flash-001`, or a local Ollama model.
-   - **System 2 Prompt:** Supports `{time}` (current local time and date).
+   - **System 2 Prompt:** Supports `{time}`, `{room}`, and `{device}`. The default prompt instructs the assistant to summarize only verified `Action State` / data payloads and never claim a device changed on a `CHAT` turn without a confirmed tool result. On `CHAT` turns where System 1 executed no device action, the integration also automatically appends a runtime no-action safety guard (even when using a custom System 2 prompt) so smaller models do not hallucinate completed device actions.
    - **Assist-Exposed Entities Only:** Checked (`true`) by default for security.
    - **Device Control Granularity:** Choose `Full`, `Compact`, or `Minimal (State-aware single action)`.
    - **Multi-Action Routing Mode:** Choose `Single Action (1 System 1 turn)`, `Multi-Action (Up to Max Turns)`, or `Multi-Action (Loop until DONE)` (with a 10-turn safety cap).

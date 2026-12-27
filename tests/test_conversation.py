@@ -1375,6 +1375,36 @@ class TestDualModelConversationEntity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(added), 1)
         self.assertEqual(added[0]._attr_name, "Bedroom Hub")
 
+    async def test_default_prompts_and_chat_no_action_guard(self) -> None:
+        self.assertEqual(self.entity.default_sys1, cf_module.DEFAULT_SYS1)
+        self.assertEqual(self.entity.default_sys2, cf_module.DEFAULT_SYS2)
+        self.assertIn("{room}", cf_module.DEFAULT_SYS1)
+        self.assertIn("{device}", cf_module.DEFAULT_SYS1)
+        self.assertIn("Never select 'CHAT'", cf_module.DEFAULT_SYS1)
+        self.assertIn("{time}", cf_module.DEFAULT_SYS2)
+        self.assertIn("never invent or claim", cf_module.DEFAULT_SYS2)
+
+        seen_sys2_prompts: list[str] = []
+
+        async def _fake_call_llm(session, provider, model, sys_prompt, user_prompt, **kwargs):
+            if "choices_list" in kwargs:
+                return "CHAT"
+            seen_sys2_prompts.append(sys_prompt)
+            return "I could not match a device action for that request."
+
+        with (
+            patch.object(conv_module, "async_get_clientsession", return_value=MagicMock()),
+            patch.object(conv_module.service_helper, "async_get_all_descriptions", AsyncMock(return_value={})),
+            patch.object(conv_module.dr, "async_get", return_value=MagicMock(async_get=lambda did: None)),
+            patch.object(conv_module.ar, "async_get", return_value=MagicMock()),
+            patch.object(conv_module.er, "async_get", return_value=MagicMock(async_get=lambda eid: None)),
+            patch.object(self.entity, "_call_llm", side_effect=_fake_call_llm),
+        ):
+            await self.entity.async_process(ConversationInput(text="Turn on the light"))
+
+        self.assertIn("no device-control tools are available", seen_sys2_prompts[0])
+        self.assertIn("Never claim a device was turned on", seen_sys2_prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main()
