@@ -266,7 +266,7 @@ class DualModelConversationEntity(conversation.ConversationEntity):
                 + "\n\nReply ONLY with the exact text of one of the choices above."
             )
 
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": [
                 {"role": "system", "content": sys_prompt_final},
@@ -275,8 +275,13 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             "temperature": 0.0,
             "stream": False,
         }
+        if choices_list:
+            # Stop right after the chosen line so small/decision models do not
+            # ramble or loop until the HTTP timeout fires.
+            payload["max_tokens"] = 128
+            payload["stop"] = ["\n", "</think>"]
         async with session.post(
-            url, json=payload, timeout=aiohttp.ClientTimeout(total=20)
+            url, json=payload, timeout=aiohttp.ClientTimeout(total=45)
         ) as resp:
             if resp.status >= 400:
                 body = await resp.text()
@@ -290,7 +295,14 @@ class DualModelConversationEntity(conversation.ConversationEntity):
             if not choices:
                 raise RuntimeError(f"{provider_label} returned no choices")
             raw = str(choices[0]["message"]["content"]).strip()
-            return raw if choices_list else _strip_thinking(raw)
+            if choices_list:
+                # Use the first non-empty line in case the server ignores stop.
+                for line in raw.splitlines():
+                    cleaned = line.strip()
+                    if cleaned:
+                        return cleaned
+                return raw
+            return _strip_thinking(raw)
 
     async def _run_tool_loop(
         self,
