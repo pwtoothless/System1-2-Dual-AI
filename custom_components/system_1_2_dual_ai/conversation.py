@@ -14,7 +14,7 @@ import aiohttp
 from homeassistant.components import conversation
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_API_KEY, CONF_URL
+from homeassistant.const import CONF_API_KEY, CONF_NAME, CONF_URL
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
@@ -71,6 +71,7 @@ ACTION_SERVICE_MAP = {
 
 MAX_DECISION_CHOICES = 255
 CONF_LM_STUDIO_URL = "lm_studio_url"
+DEFAULT_NAME = "System 1 & 2 Dual AI"
 MAX_TOOL_ITERATIONS = 5
 DEFAULT_MULTI_ACTION_MODE = "max_turns"
 DEFAULT_MAX_ACTION_TURNS = 3
@@ -210,6 +211,10 @@ async def async_setup_entry(
     """Set up the System 1 & 2 Dual AI conversation entity."""
     config_data = dict(config_entry.data)
     config_data.update(config_entry.options)
+    if not (config_data.get(CONF_NAME) or "").strip() and getattr(
+        config_entry, "title", None
+    ):
+        config_data[CONF_NAME] = config_entry.title
     async_add_entities(
         [DualModelConversationEntity(hass, config_entry.entry_id, config_data)]
     )
@@ -219,7 +224,7 @@ class DualModelConversationEntity(conversation.ConversationEntity):
     """Dual-model (System 1 router + System 2 responder) conversation entity."""
 
     _attr_has_entity_name = True
-    _attr_name = "System 1 & 2 Dual AI"
+    _attr_name = DEFAULT_NAME
     _attr_supported_features = conversation.ConversationEntityFeature.CONTROL
 
     def __init__(
@@ -229,6 +234,12 @@ class DualModelConversationEntity(conversation.ConversationEntity):
         self.hass = hass
         self._attr_unique_id = entry_id
         self.config_data = config_data
+        raw_name = config_data.get(CONF_NAME)
+        self._attr_name = (
+            raw_name.strip()
+            if isinstance(raw_name, str) and raw_name.strip()
+            else DEFAULT_NAME
+        )
         self.default_sys1 = (
             "You are a smart home router. The user is in the '{room}' speaking via '{device}'. "
             "Pick the most appropriate action from the choices to fulfill the command. "
